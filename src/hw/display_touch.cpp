@@ -1,0 +1,156 @@
+#include "display_touch.h"
+#include <Wire.h>
+#include <Arduino_GFX_Library.h>
+#include "settings.h"
+
+SemaphoreHandle_t g_lvgl_mutex;
+PanelRev g_panel_rev = PanelRev::V1_SH8601_FT3168;
+
+static Arduino_DataBus *s_bus;
+static Arduino_OLED *s_gfx;
+static uint8_t s_tca_out = 0xFF;
+static uint32_t s_last_touch = 0;
+static bool s_touch_v2 = false;
+
+bool i2c_probe(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+void i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+bool i2c_read_reg(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)addr, (int)len) != (int)len) return false;
+  for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
+  return true;
+}
+
+void tca_set(uint8_t pin, bool level) {
+  if (level) s_tca_out |= (1 << pin); else s_tca_out &= ~(1 << pin);
+  i2c_write_reg(ADDR_TCA9554, 0x01, s_tca_out);
+}
+
+static void tca_init() {
+  i2c_write_reg(ADDR_TCA9554, 0x03, 0x00);  // all outputs
+  s_tca_out = (1 << EXIO_SD_CS);
+  i2c_write_reg(ADDR_TCA9554, 0x01, s_tca_out);
+}
+
+static bool touch_read(int16_t &x, int16_t &y) {
+  uint8_t b[6];
+  if (s_touch_v2) {
+    if (!i2c_read_reg(ADDR_CST820, 0x01, b, 6)) return false;
+    // b[0]=gesture, b[1]=finger count, b[2..5]=x/y
+    if ((b[1] & 0x0F) == 0) return false;
+    x = ((b[2] & 0x0F) << 8) | b[3];
+    y = ((b[4] & 0x0F) << 8) | b[5];
+    x -= V2_X_OFFSET;
+  } else {
+    if (!i2c_read_reg(ADDR_FT3168, 0x02, b, 5)) return false;
+    if ((b[0] & 0x0F) == 0) return false;
+    x = ((b[1] & 0x0F) << 8) | b[2];
+    y = ((b[3] & 0x0F) << 8) | b[4];
+  }
+  x = constrain(x, 0, LCD_W - 1);
+  y = constrain(y, 0, LCD_H - 1);
+  return true;
+}
+
+static void touch_cb(lv_indev_t *, lv_indev_data_t *d) {
+  int16_t x, y;
+  if (touch_read(x, y)) {
+    d->point.x = x; d->point.y = y;
+    d->state = LV_INDEV_STATE_PRESSED;
+    s_last_touch = millis();
+  } else {
+    d->state = LV_INDEV_STATE_RELEASED;
+  }
+}
+
+static void flush_cb(lv_display_t *disp, const lv_area_t *a, uint8_t *px) {
+  uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
+  s_gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)px, w, h);
+  lv_display_flush_ready(disp);
+}
+
+uint32_t display_last_touch_ms() { return s_last_touch; }
+
+void display_set_brightness(uint8_t pct) {
+  pct = constrain(pct, 10, 100);
+  s_gfx->setBrightness(map(pct, 0, 100, 0, 255));  // MIPI DCS 0x51
+}
+
+void display_power(bool on) {
+  if (on) {
+    s_gfx->displayOn();
+    display_set_brightness(g_cfg.brightness);
+  } else {
+    s_gfx->setBrightness(0);
+    s_gfx->displayOff();
+  }
+}
+
+bool display_touch_begin() {
+  Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
+  if (!i2c_probe(ADDR_TCA9554)) { Serial.println("TCA9554 missing"); return false; }
+  tca_init();
+
+  // Power + reset sequencing
+  tca_set(EXIO_LCD_PWR, true);
+  tca_set(EXIO_LCD_RST, false);
+  tca_set(EXIO_TOUCH_RST, false);
+  delay(20);
+  tca_set(EXIO_LCD_RST, true);
+  tca_set(EXIO_TOUCH_RST, true);
+  delay(60);
+
+  // Runtime revision detection
+  if (i2c_probe(ADDR_CST820)) { g_panel_rev = PanelRev::V2_CO5300_CST820; s_touch_v2 = true; }
+  else if (i2c_probe(ADDR_FT3168)) { g_panel_rev = PanelRev::V1_SH8601_FT3168; }
+  Serial.printf("Panel revision: %s\n", s_touch_v2 ? "V2 (CO5300/CST820)" : "V1 (SH8601/FT3168)");
+
+  s_bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCK, LCD_D0, LCD_D1, LCD_D2, LCD_D3);
+  if (s_touch_v2)
+    s_gfx = new Arduino_CO5300(s_bus, GFX_NOT_DEFINED, 0, LCD_W, LCD_H, V2_X_OFFSET, 0, 0, 0);
+  else
+    s_gfx = new Arduino_SH8601(s_bus, GFX_NOT_DEFINED, 0, LCD_W, LCD_H);
+  if (!s_gfx->begin(40000000)) { Serial.println("gfx begin failed"); return false; }
+  s_gfx->fillScreen(0x0000);
+  display_set_brightness(g_cfg.brightness);
+
+  lv_init();
+  lv_tick_set_cb([]() -> uint32_t { return millis(); });
+  const uint32_t buf_px = LCD_W * 60;
+  void *b1 = heap_caps_malloc(buf_px * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+  void *b2 = heap_caps_malloc(buf_px * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
+  if (!b1 || !b2) { Serial.println("LVGL buffer alloc failed"); return false; }
+  lv_display_t *d = lv_display_create(LCD_W, LCD_H);
+  lv_display_set_flush_cb(d, flush_cb);
+  lv_display_set_buffers(d, b1, b2, buf_px * sizeof(lv_color_t), LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_color_format(d, LV_COLOR_FORMAT_RGB565);
+
+  lv_indev_t *in = lv_indev_create();
+  lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_read_cb(in, touch_cb);
+
+  g_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
+  s_last_touch = millis();
+  return true;
+}
+
+void lvgl_task(void *) {
+  for (;;) {
+    uint32_t wait = 5;
+    if (xSemaphoreTakeRecursive(g_lvgl_mutex, portMAX_DELAY)) {
+      wait = lv_timer_handler();
+      xSemaphoreGiveRecursive(g_lvgl_mutex);
+    }
+    vTaskDelay(pdMS_TO_TICKS(constrain(wait, 4, 16)));
+  }
+}

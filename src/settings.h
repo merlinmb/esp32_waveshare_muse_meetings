@@ -1,0 +1,20 @@
+#pragma once
+#include <Arduino.h>
+#include <Preferences.h>
+
+#define MAX_WIFI 5
+
+struct Settings {
+  String muse_cookie, tts_url, tts_model, tts_voice;
+  bool tts_enabled = true;
+  String meetings_url, meetings_key, mcp_url;
+  uint8_t brightness = 80, mic_gain = 6, speaker_vol = 70;
+  uint16_t nap_timeout = 60;
+  bool auto_sync = true;
+};
+
+extern Settings g_cfg;
+void settings_load();
+void settings_save();
+bool wifi_creds_get(int idx, String &ssid, String &pass);
+bool wifi_creds_add(const String &ssid, const String &pass);  // replaces same SSID, else first free/oldest slot

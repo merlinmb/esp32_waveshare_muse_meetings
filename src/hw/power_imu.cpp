@@ -1,0 +1,164 @@
+#include "power_imu.h"
+#include <Wire.h>
+#include <XPowersLib.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
+#include "board_config.h"
+#include "display_touch.h"
+#include "audio_codec.h"
+#include "sd_storage.h"
+#include "settings.h"
+#include "net/wifi_manager.h"
+
+static XPowersAXP2101 pmu;
+static bool s_pmu_ok = false, s_imu_ok = false;
+static volatile bool s_nap = false, s_rec = false, s_shake = false, s_lift = false;
+static volatile uint32_t s_activity = 0;
+static float s_last_mag = 1.0f;
+
+static uint8_t bcd2dec(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
+static uint8_t dec2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
+
+bool power_begin() {
+  s_pmu_ok = pmu.begin(Wire, ADDR_AXP2101, I2C_SDA, I2C_SCL);
+  if (s_pmu_ok) {
+    pmu.enableBattVoltageMeasure();
+    pmu.enableBattDetection();
+    pmu.disableTSPinMeasure();
+    pmu.disableIRQ(XPOWERS_AXP2101_ALL_IRQ);
+    pmu.clearIrqStatus();
+    pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ);
+  }
+  // QMI8658: accel only, +-4g, 125 Hz
+  uint8_t id = 0;
+  if (i2c_read_reg(ADDR_QMI8658, 0x00, &id, 1) && id == 0x05) {
+    i2c_write_reg(ADDR_QMI8658, 0x02, 0x60);  // auto-increment
+    i2c_write_reg(ADDR_QMI8658, 0x03, 0x16);  // aFS 4g, ODR 125Hz
+    i2c_write_reg(ADDR_QMI8658, 0x08, 0x01);  // enable accel
+    s_imu_ok = true;
+  }
+  power_note_activity();
+  return s_pmu_ok;
+}
+
+int power_battery_pct() { return s_pmu_ok && pmu.isBatteryConnect() ? pmu.getBatteryPercent() : -1; }
+bool power_charging() { return s_pmu_ok && pmu.isCharging(); }
+void power_note_activity() { s_activity = millis(); }
+bool power_is_napping() { return s_nap; }
+void power_set_recording(bool r) { s_rec = r; if (r) power_note_activity(); }
+bool imu_take_shake() { bool v = s_shake; s_shake = false; return v; }
+bool imu_take_lift() { bool v = s_lift; s_lift = false; return v; }
+
+void power_shutdown() {
+  sd_unmount();
+  if (s_pmu_ok) pmu.shutdown();
+}
+
+static bool imu_read_mag(float &mag) {
+  uint8_t b[6];
+  if (!s_imu_ok || !i2c_read_reg(ADDR_QMI8658, 0x35, b, 6)) return false;
+  float x = (int16_t)(b[0] | b[1] << 8) / 8192.0f;
+  float y = (int16_t)(b[2] | b[3] << 8) / 8192.0f;
+  float z = (int16_t)(b[4] | b[5] << 8) / 8192.0f;
+  mag = sqrtf(x * x + y * y + z * z);
+  return true;
+}
+
+static void imu_poll() {
+  float m;
+  if (!imu_read_mag(m)) return;
+  float delta = fabsf(m - s_last_mag);
+  s_last_mag = m;
+  if (delta > 0.9f) { s_shake = true; power_note_activity(); }
+  else if (delta > 0.35f) { s_lift = true; }
+}
+
+static void enter_nap() {
+  s_nap = true;
+  audio_pa_enable(false);
+  display_power(false);
+  gpio_wakeup_enable((gpio_num_t)PIN_BOOT, GPIO_INTR_LOW_LEVEL);
+  gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(300 * 1000);  // poll IMU for motion-wake
+  for (;;) {
+    esp_light_sleep_start();
+    uint32_t cause = esp_sleep_get_wakeup_cause();
+    if (cause == ESP_SLEEP_WAKEUP_GPIO) break;
+    float m;
+    if (imu_read_mag(m)) {
+      bool moved = fabsf(m - s_last_mag) > 0.5f;
+      s_last_mag = m;
+      if (moved) break;
+    }
+  }
+}
+
+static void wake() {
+  s_nap = false;
+  power_note_activity();
+  display_power(true);
+  wifi_on_wake();  // explicit disconnect/connect cycle with backoff
+}
+
+void power_task(void *) {
+  uint32_t lastPmu = 0;
+  for (;;) {
+    imu_poll();
+    if (!s_nap && display_last_touch_ms() > s_activity) s_activity = display_last_touch_ms();
+    if (digitalRead(PIN_BOOT) == LOW && !s_nap) power_note_activity();
+
+    if (s_pmu_ok && millis() - lastPmu > 100) {
+      lastPmu = millis();
+      pmu.getIrqStatus();
+      if (pmu.isPekeyLongPressIRQ()) { pmu.clearIrqStatus(); power_shutdown(); }
+      if (pmu.isPekeyShortPressIRQ()) {
+        pmu.clearIrqStatus();
+        enter_nap();
+        wake();
+      }
+      pmu.clearIrqStatus();
+    }
+
+    if (!s_nap && !s_rec && !audio_is_busy() && g_cfg.nap_timeout > 0 &&
+        millis() - s_activity > (uint32_t)g_cfg.nap_timeout * 1000) {
+      enter_nap();
+      wake();
+    }
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+bool rtc_get(struct tm &t) {
+  uint8_t b[7];
+  if (!i2c_read_reg(ADDR_PCF85063, 0x04, b, 7)) return false;
+  if (b[0] & 0x80) return false;  // oscillator stopped: time invalid
+  t = {};
+  t.tm_sec = bcd2dec(b[0] & 0x7F);
+  t.tm_min = bcd2dec(b[1] & 0x7F);
+  t.tm_hour = bcd2dec(b[2] & 0x3F);
+  t.tm_mday = bcd2dec(b[3] & 0x3F);
+  t.tm_wday = b[4] & 7;
+  t.tm_mon = bcd2dec(b[5] & 0x1F) - 1;
+  t.tm_year = bcd2dec(b[6]) + 100;
+  return true;
+}
+
+void rtc_set(const struct tm &t) {
+  Wire.beginTransmission(ADDR_PCF85063);
+  Wire.write(0x04);
+  Wire.write(dec2bcd(t.tm_sec)); Wire.write(dec2bcd(t.tm_min)); Wire.write(dec2bcd(t.tm_hour));
+  Wire.write(dec2bcd(t.tm_mday)); Wire.write(t.tm_wday); Wire.write(dec2bcd(t.tm_mon + 1));
+  Wire.write(dec2bcd(t.tm_year - 100));
+  Wire.endTransmission();
+}
+
+static String fmt(const char *f) {
+  struct tm t;
+  if (!rtc_get(t)) { time_t n = time(nullptr); localtime_r(&n, &t); }
+  char buf[32];
+  strftime(buf, sizeof buf, f, &t);
+  return buf;
+}
+String rtc_stamp() { return fmt("%Y%m%d_%H%M%S"); }
+String rtc_iso() { return fmt("%Y-%m-%dT%H:%M:%S"); }

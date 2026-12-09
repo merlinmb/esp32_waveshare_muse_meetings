@@ -1,0 +1,92 @@
+#include "settings.h"
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef SECRET_MUSE_COOKIE
+#define SECRET_MUSE_COOKIE ""
+#endif
+#ifndef SECRET_TTS_URL
+#define SECRET_TTS_URL ""
+#endif
+#ifndef SECRET_MEETINGS_URL
+#define SECRET_MEETINGS_URL "https://meetings.mgbeets.com"
+#endif
+#ifndef SECRET_MEETINGS_KEY
+#define SECRET_MEETINGS_KEY ""
+#endif
+
+Settings g_cfg;
+
+void settings_load() {
+  Preferences p;
+  p.begin("muse_auth", true);
+  g_cfg.muse_cookie = p.getString("session_cookie", SECRET_MUSE_COOKIE);
+  p.end();
+  p.begin("cfg", true);
+  g_cfg.tts_url = p.getString("tts_url", SECRET_TTS_URL);
+  g_cfg.tts_model = p.getString("tts_model", "kokoro");
+  g_cfg.tts_voice = p.getString("tts_voice", "af_heart");
+  g_cfg.tts_enabled = p.getBool("tts_enabled", true);
+  g_cfg.meetings_url = p.getString("meetings_url", SECRET_MEETINGS_URL);
+  g_cfg.meetings_key = p.getString("meetings_key", SECRET_MEETINGS_KEY);
+  g_cfg.mcp_url = p.getString("mcp_url", g_cfg.meetings_url + "/mcp");
+  g_cfg.brightness = p.getUChar("brightness", 80);
+  g_cfg.mic_gain = p.getUChar("mic_gain", 6);
+  g_cfg.speaker_vol = p.getUChar("speaker_vol", 70);
+  g_cfg.nap_timeout = p.getUShort("nap_timeout", 60);
+  g_cfg.auto_sync = p.getBool("auto_sync", true);
+  p.end();
+}
+
+void settings_save() {
+  Preferences p;
+  p.begin("muse_auth", false);
+  p.putString("session_cookie", g_cfg.muse_cookie);
+  p.end();
+  p.begin("cfg", false);
+  p.putString("tts_url", g_cfg.tts_url);
+  p.putString("tts_model", g_cfg.tts_model);
+  p.putString("tts_voice", g_cfg.tts_voice);
+  p.putBool("tts_enabled", g_cfg.tts_enabled);
+  p.putString("meetings_url", g_cfg.meetings_url);
+  p.putString("meetings_key", g_cfg.meetings_key);
+  p.putString("mcp_url", g_cfg.mcp_url);
+  p.putUChar("brightness", g_cfg.brightness);
+  p.putUChar("mic_gain", g_cfg.mic_gain);
+  p.putUChar("speaker_vol", g_cfg.speaker_vol);
+  p.putUShort("nap_timeout", g_cfg.nap_timeout);
+  p.putBool("auto_sync", g_cfg.auto_sync);
+  p.end();
+}
+
+bool wifi_creds_get(int idx, String &ssid, String &pass) {
+  Preferences p;
+  p.begin("wifi", true);
+  ssid = p.getString(("s" + String(idx)).c_str(), "");
+  pass = p.getString(("p" + String(idx)).c_str(), "");
+  p.end();
+  if (ssid.isEmpty() && idx == 0) {
+#ifdef SECRET_WIFI_SSID
+    ssid = SECRET_WIFI_SSID;
+    pass = SECRET_WIFI_PASS;
+#endif
+  }
+  return !ssid.isEmpty();
+}
+
+bool wifi_creds_add(const String &ssid, const String &pass) {
+  Preferences p;
+  p.begin("wifi", false);
+  int slot = -1;
+  for (int i = 0; i < MAX_WIFI; i++) {
+    String s = p.getString(("s" + String(i)).c_str(), "");
+    if (s == ssid) { slot = i; break; }
+    if (s.isEmpty() && slot < 0) slot = i;
+  }
+  if (slot < 0) slot = p.getUChar("next", 0) % MAX_WIFI;  // round-robin replace
+  p.putUChar("next", (slot + 1) % MAX_WIFI);
+  p.putString(("s" + String(slot)).c_str(), ssid);
+  p.putString(("p" + String(slot)).c_str(), pass);
+  p.end();
+  return true;
+}
