@@ -2,147 +2,171 @@
 #include "ui_theme.h"
 #include "net/muse_unchained.h"
 #include "hw/audio_codec.h"
+#include <Arduino.h>
+#include <Arduino_GFX_Library.h>
+#include <esp_heap_caps.h>
 #include <math.h>
+// RoboEyes defines very short global macros (N, E, S, W, ON, OFF, DEFAULT...). Keep it the last
+// include of this translation unit and do not use those names for identifiers below.
+#ifdef DEFAULT
+#undef DEFAULT
+#endif
+#include <FluxGarage_RoboEyes.h>
 
-#define NPART 6
+// Off-screen RGB565 canvas exposing the small Adafruit-style API RoboEyes expects.
+// RoboEyes passes monochrome colours (0 = background, 1 = eye colour); map them to RGB565.
+class EyeCanvas : public Arduino_Canvas {
+ public:
+  using Arduino_Canvas::fillRoundRect;
+  using Arduino_Canvas::fillTriangle;
 
-struct Avatar {
-  lv_obj_t *box, *glow, *body, *eye_l, *eye_r, *mouth, *ring, *part[NPART], *zzz[3];
-  int size;
-  AvatarReaction react = AvatarReaction::None;
-  uint32_t react_until = 0, next_blink = 0, blink_until = 0;
-  float ring_lvl = 0, mouth_lvl = 0;
+  EyeCanvas(int w, int h) : Arduino_Canvas(w, h, nullptr) {}
+
+  bool alloc() {
+    _framebuffer = (uint16_t *)heap_caps_aligned_alloc(16, (size_t)WIDTH * HEIGHT * 2, MALLOC_CAP_SPIRAM);
+    if (_framebuffer) memset(_framebuffer, 0, (size_t)WIDTH * HEIGHT * 2);
+    return _framebuffer != nullptr;
+  }
+
+  void clearDisplay() { fillScreen(bg); }
+  void display() { if (on_frame) on_frame(); }
+  void fillRoundRect(int16_t x, int16_t y, int16_t w, int16_t h, int16_t r, uint8_t c) {
+    if (w > 0 && h > 0) Arduino_Canvas::fillRoundRect(x, y, w, h, r, c ? fg : bg);
+  }
+  void fillTriangle(int16_t x0, int16_t y0, int16_t x1, int16_t y1, int16_t x2, int16_t y2, uint8_t c) {
+    Arduino_Canvas::fillTriangle(x0, y0, x1, y1, x2, y2, c ? fg : bg);
+  }
+
+  uint16_t fg = 0xFFFF, bg = 0x0000;
+  void (*on_frame)() = nullptr;
 };
-static Avatar A;
 
-static lv_obj_t *circle(lv_obj_t *p, int d, lv_color_t c, lv_opa_t o = LV_OPA_COVER) {
-  lv_obj_t *x = lv_obj_create(p);
-  lv_obj_remove_style_all(x);
-  lv_obj_set_size(x, d, d);
-  lv_obj_set_style_radius(x, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_bg_color(x, c, 0);
-  lv_obj_set_style_bg_opa(x, o, 0);
-  lv_obj_remove_flag(x, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
-  return x;
-}
+static EyeCanvas *s_cv;
+static RoboEyes<EyeCanvas> *s_eyes;
+static lv_obj_t *s_img;
+static int s_w, s_h, s_eye_w, s_eye_h;
+static AvatarReaction s_react = AvatarReaction::None;
+static uint32_t s_react_until = 0;
+static MuseState s_state = MuseState::Idle;
+static AvatarReaction s_applied_react = AvatarReaction::None;
+static bool s_applied = false;
+static float s_mouth = 0;
 
 void muse_avatar_react(AvatarReaction r) {
-  A.react = r;
-  A.react_until = lv_tick_get() + (r == AvatarReaction::Dizzy ? 1800 : 1200);
+  s_react = r;
+  s_react_until = lv_tick_get() + (r == AvatarReaction::Dizzy ? 1800 : 1200);
 }
 
-static void place(lv_obj_t *o, float cx, float cy) {
-  lv_obj_set_pos(o, (int)(cx - lv_obj_get_width(o) / 2.0f), (int)(cy - lv_obj_get_height(o) / 2.0f));
+static uint16_t rgb565(lv_color_t c) { return lv_color_to_u16(c); }
+
+// Drawn on top of the eyes once per frame (mouth while speaking, Zzz while asleep).
+static void overlay() {
+  if (!s_cv) return;
+  float t = millis() / 1000.0f;
+  if (s_state == MuseState::Speaking) {
+    s_mouth += (audio_spk_level() - s_mouth) * 0.4f;
+    int mw = s_w * 0.16f, mh = 6 + (int)(s_mouth * s_h * 0.13f);
+    int y = s_h * 0.80f - 3;
+    s_cv->Arduino_Canvas::fillRoundRect((s_w - mw) / 2, y, mw, mh, mh / 2, s_cv->fg);
+  } else {
+    s_mouth = 0;
+  }
+  if (s_state == MuseState::Sleeping) {
+    for (int i = 0; i < 3; i++) {
+      float p = fmodf(t * 0.4f + i / 3.0f, 1.0f);
+      int x = (int)(s_w * 0.62f + p * 36 + i * 6);
+      int y = (int)(s_h * 0.40f - p * 56);
+      s_cv->setTextSize(2 + (int)(p * 3));
+      s_cv->drawChar(x, y, 'Z', s_cv->fg, s_cv->fg);  // bg == fg draws without a background box
+    }
+  }
+}
+
+// Re-applies mood / behaviour whenever the Muse state or a reaction changes.
+static void apply(MuseState st, AvatarReaction react) {
+  auto &e = *s_eyes;
+  int eh = s_eye_h, ew = s_eye_w;
+  lv_color_t col = COL_MUSE;
+  bool idle = false, blink = true, asleep = false;
+  int mood = 0;
+
+  switch (st) {
+    case MuseState::Listening: eh = s_eye_h * 1.2f; ew = s_eye_w * 1.05f; break;
+    case MuseState::Thinking: idle = true; mood = TIRED; col = COL_WARN; break;
+    case MuseState::Speaking: mood = HAPPY; col = COL_SPEAK; break;
+    case MuseState::Sleeping: asleep = true; blink = false; mood = TIRED; col = lv_color_hex(0x1E5560); break;
+    default: idle = true; break;
+  }
+  if (react == AvatarReaction::Happy) { mood = HAPPY; col = COL_OK; idle = false; asleep = false; blink = true; }
+  if (react == AvatarReaction::Dizzy) { mood = TIRED; col = COL_WARN; idle = false; asleep = false; }
+
+  s_cv->fg = rgb565(col);
+  e.setWidth(ew, ew);
+  e.setHeight(eh, eh);
+  e.setMood(mood);
+  e.setAutoblinker(blink, 2, 4);
+  e.setCuriosity(st == MuseState::Idle);
+  if (idle) e.setIdleMode(true, st == MuseState::Thinking ? 0 : 2, st == MuseState::Thinking ? 1 : 3);
+  else { e.setIdleMode(false); e.setPosition(0); }
+  if (asleep) e.close(); else e.open();
+  if (react == AvatarReaction::Happy) e.anim_laugh();
+
+  s_state = st;
+  s_applied_react = react;
+  s_applied = true;
 }
 
 static void tick(lv_timer_t *) {
   uint32_t now = lv_tick_get();
-  float t = now / 1000.0f;
   MuseState st = muse_state();
-  float c = A.size / 2.0f;
-  float bodyR = A.size * 0.30f;
+  bool reacting = s_react != AvatarReaction::None && now < s_react_until;
+  if (!reacting) s_react = AvatarReaction::None;
 
-  bool reacting = A.react != AvatarReaction::None && now < A.react_until;
-  if (!reacting) A.react = AvatarReaction::None;
-
-  // Body motion
-  float dx = 0, dy = sinf(t * 2.0f) * 4;                   // breathing float
-  if (st == MuseState::Sleeping) dy = sinf(t * 1.0f) * 6 + 8;
-  if (reacting && A.react == AvatarReaction::Happy) dy = -fabsf(sinf(t * 10)) * 14;
-  if (reacting && A.react == AvatarReaction::Dizzy) dx = sinf(t * 22) * 8;
-  float bx = c + dx, by = c + dy;
-  int bsz = (int)(bodyR * 2 * (1.0f + 0.02f * sinf(t * 2.0f)));
-  lv_obj_set_size(A.body, bsz, bsz);
-  place(A.body, bx, by);
-
-  lv_color_t accent = st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE :
-                      st == MuseState::Sleeping ? lv_color_hex(0x1E3A40) : COL_MUSE;
-  lv_obj_set_style_bg_color(A.body, st == MuseState::Sleeping ? lv_color_hex(0x10181C) : lv_color_hex(0x0B2A33), 0);
-  lv_obj_set_style_border_color(A.body, accent, 0);
-  lv_obj_set_style_shadow_color(A.glow, accent, 0);
-  place(A.glow, bx, by);
-  lv_obj_set_style_shadow_width(A.glow, 30 + (int)(10 * sinf(t * 2)), 0);
-  lv_obj_set_style_shadow_opa(A.glow, st == MuseState::Sleeping ? LV_OPA_20 : LV_OPA_60, 0);
-
-  // Eyes
-  float ew = bodyR * 0.22f, eh = bodyR * 0.34f;
-  if (st == MuseState::Listening) eh *= 1.35f, ew *= 1.2f;
-  if (st == MuseState::Sleeping) eh = 3;
-  if (now > A.next_blink) { A.blink_until = now + 120; A.next_blink = now + 2500 + (now * 7919) % 2500; }
-  if (now < A.blink_until) eh = 3;
-  if (reacting && A.react == AvatarReaction::Happy) eh = 5;
-  if (reacting && A.react == AvatarReaction::Dizzy) eh = 4 + fabsf(sinf(t * 18)) * 12;
-  lv_obj_set_size(A.eye_l, (int)ew, (int)eh);
-  lv_obj_set_size(A.eye_r, (int)ew, (int)eh);
-  place(A.eye_l, bx - bodyR * 0.42f, by - bodyR * 0.15f);
-  place(A.eye_r, bx + bodyR * 0.42f, by - bodyR * 0.15f);
-
-  // Mouth: lip-sync from speaker RMS when speaking
-  float target = st == MuseState::Speaking ? audio_spk_level() : 0;
-  A.mouth_lvl += (target - A.mouth_lvl) * 0.4f;
-  int mw = (int)(bodyR * 0.55f), mh = 5 + (int)(A.mouth_lvl * bodyR * 0.6f);
-  if (st == MuseState::Thinking) mw = (int)(bodyR * 0.2f), mh = (int)(bodyR * 0.2f);
-  if (reacting && A.react == AvatarReaction::Happy) mw = (int)(bodyR * 0.8f), mh = 12;
-  lv_obj_set_size(A.mouth, mw, mh);
-  lv_obj_set_style_radius(A.mouth, mh / 2 + 1, 0);
-  place(A.mouth, bx, by + bodyR * 0.45f);
-
-  // Listening ring follows mic RMS
-  if (st == MuseState::Listening) {
-    A.ring_lvl += (audio_mic_level() - A.ring_lvl) * 0.35f;
-    int d = (int)(bodyR * 2.3f + A.ring_lvl * bodyR * 0.9f);
-    lv_obj_set_size(A.ring, d, d);
-    place(A.ring, c, c);
-    lv_obj_remove_flag(A.ring, LV_OBJ_FLAG_HIDDEN);
-  } else lv_obj_add_flag(A.ring, LV_OBJ_FLAG_HIDDEN);
-
-  // Orbiting particles while thinking
-  for (int i = 0; i < NPART; i++) {
-    if (st == MuseState::Thinking) {
-      float a = t * 3.2f + i * 6.2832f / NPART;
-      place(A.part[i], c + cosf(a) * bodyR * 1.45f, c + sinf(a) * bodyR * 1.45f * 0.55f);
-      lv_obj_remove_flag(A.part[i], LV_OBJ_FLAG_HIDDEN);
-    } else lv_obj_add_flag(A.part[i], LV_OBJ_FLAG_HIDDEN);
+  if (!s_applied || st != s_state || s_react != s_applied_react) apply(st, s_react);
+  if (s_react == AvatarReaction::Dizzy && !s_eyes->confused) s_eyes->anim_confused();
+  if (st == MuseState::Listening && s_react == AvatarReaction::None) {
+    int h = s_eye_h * 1.1f + (int)(audio_mic_level() * s_eye_h * 0.3f);
+    s_eyes->setHeight(h, h);
   }
 
-  // Floating Zzz
-  for (int i = 0; i < 3; i++) {
-    if (st == MuseState::Sleeping) {
-      float p = fmodf(t * 0.5f + i / 3.0f, 1.0f);
-      lv_obj_set_pos(A.zzz[i], (int)(c + bodyR * 0.6f + p * 30), (int)(c - bodyR * 0.8f - p * 50));
-      lv_obj_set_style_text_opa(A.zzz[i], (lv_opa_t)(255 * (1 - p)), 0);
-      lv_obj_remove_flag(A.zzz[i], LV_OBJ_FLAG_HIDDEN);
-    } else lv_obj_add_flag(A.zzz[i], LV_OBJ_FLAG_HIDDEN);
-  }
+  unsigned long before = s_eyes->fpsTimer;
+  s_eyes->update();
+  if (s_eyes->fpsTimer != before) lv_obj_invalidate(s_img);
 }
 
-lv_obj_t *muse_avatar_create(lv_obj_t *parent, int sz) {
-  A.size = sz;
-  A.box = lv_obj_create(parent);
-  lv_obj_remove_style_all(A.box);
-  lv_obj_set_size(A.box, sz, sz);
-  lv_obj_remove_flag(A.box, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(A.box, LV_OBJ_FLAG_CLICKABLE);
-
-  A.ring = circle(A.box, sz / 2, COL_BG, LV_OPA_TRANSP);
-  lv_obj_set_style_border_width(A.ring, 3, 0);
-  lv_obj_set_style_border_color(A.ring, COL_MUSE, 0);
-  A.glow = circle(A.box, sz / 2, lv_color_hex(0x0B2A33), LV_OPA_TRANSP);
-  lv_obj_set_style_shadow_spread(A.glow, 4, 0);
-  A.body = circle(A.box, sz / 2, lv_color_hex(0x0B2A33));
-  lv_obj_set_style_border_width(A.body, 3, 0);
-  A.eye_l = circle(A.box, 12, COL_TEXT);
-  A.eye_r = circle(A.box, 12, COL_TEXT);
-  lv_obj_set_style_radius(A.eye_l, 8, 0);
-  lv_obj_set_style_radius(A.eye_r, 8, 0);
-  A.mouth = circle(A.box, 12, COL_TEXT);
-  for (int i = 0; i < NPART; i++) A.part[i] = circle(A.box, 8, COL_MUSE);
-  for (int i = 0; i < 3; i++) {
-    A.zzz[i] = lv_label_create(A.box);
-    lv_label_set_text(A.zzz[i], "Zzz");
-    lv_obj_set_style_text_color(A.zzz[i], COL_MUSE, 0);
-    lv_obj_set_style_text_font(A.zzz[i], &lv_font_montserrat_20, 0);
+lv_obj_t *muse_avatar_create(lv_obj_t *parent, int w, int h) {
+  s_w = w;
+  s_h = h;
+  s_img = lv_canvas_create(parent);
+  s_cv = new EyeCanvas(w, h);
+  if (!s_cv->alloc()) {
+    Serial.println("Avatar canvas allocation failed");
+    lv_obj_set_size(s_img, w, h);
+    return s_img;
   }
-  lv_timer_create(tick, 16, nullptr);
-  return A.box;
+  lv_canvas_set_buffer(s_img, s_cv->getFramebuffer(), w, h, LV_COLOR_FORMAT_RGB565);
+
+  s_eyes = new RoboEyes<EyeCanvas>(*s_cv);
+  s_eyes->begin(w, h, 30);
+  s_cv->on_frame = overlay;
+
+  s_eye_w = w * 0.27f;
+  s_eye_h = h * 0.50f;
+  int space = w * 0.11f, radius = s_eye_w * 0.3f;
+  auto &e = *s_eyes;
+  e.setWidth(s_eye_w, s_eye_w);
+  e.setHeight(s_eye_h, s_eye_h);
+  e.setBorderradius(radius, radius);
+  e.setSpacebetween(space);
+  // Start from the exact resting layout so the eyes simply open instead of sliding in.
+  int x0 = (w - (2 * s_eye_w + space)) / 2, y0 = (h - s_eye_h) / 2;
+  e.eyeLwidthCurrent = e.eyeRwidthCurrent = s_eye_w;
+  e.spaceBetweenCurrent = space;
+  e.eyeLx = e.eyeLxNext = x0;
+  e.eyeRx = e.eyeRxNext = x0 + s_eye_w + space;
+  e.eyeLy = e.eyeLyNext = e.eyeRy = e.eyeRyNext = y0;
+
+  lv_obj_add_flag(s_img, LV_OBJ_FLAG_CLICKABLE);
+  lv_timer_create(tick, 10, nullptr);
+  return s_img;
 }

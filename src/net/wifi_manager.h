@@ -6,7 +6,9 @@ struct ScanItem { String ssid; int rssi; bool secure; };
 
 void wifi_begin();                       // starts manager task (Core 0)
 bool wifi_connected();
-bool wifi_ap_mode();
+bool wifi_ap_mode();                     // true while the setup AP is up (no network could be joined)
+String wifi_ap_ssid();
+String wifi_ssid();                      // joined network name, empty when not connected
 int wifi_rssi();                         // dBm, or -127
 String wifi_ip();
 bool wifi_wait_ready(uint32_t timeout_ms);   // block until connected (for network tasks)

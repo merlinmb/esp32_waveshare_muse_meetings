@@ -6,6 +6,8 @@
 #include "display_touch.h"
 
 static bool s_ok = false;
+static bool s_disabled = false;   // set on explicit unmount (shutdown) so the watcher stays quiet
+static TaskHandle_t s_watch = nullptr;
 static SemaphoreHandle_t s_mx;
 #define QUEUE_PATH "/sync_queue.json"
 
@@ -14,19 +16,44 @@ struct Lock {
   ~Lock() { xSemaphoreGiveRecursive(s_mx); }
 };
 
-bool sd_begin() {
-  tca_set(EXIO_SD_CS, true);
-  delay(10);
+static bool sd_mount_once() {
+  Lock l;
+  if (s_ok) return true;
+  tca_set(EXIO_SD_CS, true);  // DAT3/CS idles high for SD-bus mode
+  delay(20);
   SD_MMC.setPins(SD_CLK, SD_CMD, SD_D0);
-  s_ok = SD_MMC.begin("/sdcard", true);  // 1-bit mode
+  // Retry at lower bus speeds: some cards / wiring only mount reliably slower than 20 MHz.
+  const int freqs[] = {20000, 10000, 4000};
+  for (int f : freqs) {
+    if (SD_MMC.begin("/sdcard", true, false, f) && SD_MMC.cardType() != CARD_NONE) { s_ok = true; break; }
+    SD_MMC.end();
+    delay(50);
+  }
   if (s_ok) {
     if (!SD_MMC.exists("/recordings")) SD_MMC.mkdir("/recordings");
     if (!SD_MMC.exists("/transcripts")) SD_MMC.mkdir("/transcripts");
+    Serial.printf("SD: mounted, %llu MB\n", SD_MMC.cardSize() / (1024 * 1024));
   }
-  Serial.printf("SD: %s\n", s_ok ? "mounted" : "FAILED");
   return s_ok;
 }
-void sd_unmount() { Lock l; if (s_ok) SD_MMC.end(); s_ok = false; }
+
+// Keeps trying to mount until a card is found, so inserting a card after boot works too.
+static void sd_watch_task(void *) {
+  for (;;) {
+    if (!s_ok && !s_disabled && !sd_mount_once()) Serial.println("SD: no card / mount failed");
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(s_ok ? 10000 : 5000));
+  }
+}
+
+bool sd_begin() {
+  if (!s_mx) s_mx = xSemaphoreCreateRecursiveMutex();
+  sd_mount_once();
+  Serial.printf("SD: %s\n", s_ok ? "mounted" : "FAILED (will keep retrying)");
+  xTaskCreatePinnedToCore(sd_watch_task, "sd_watch", 4096, nullptr, 1, &s_watch, CORE_NET);
+  return s_ok;
+}
+void sd_request_mount() { s_disabled = false; if (s_watch) xTaskNotifyGive(s_watch); }
+void sd_unmount() { Lock l; s_disabled = true; if (s_ok) SD_MMC.end(); s_ok = false; }
 bool sd_ready() { return s_ok; }
 uint64_t sd_free_bytes() { return s_ok ? SD_MMC.totalBytes() - SD_MMC.usedBytes() : 0; }
 String sd_wav_path(const String &b) { return "/recordings/" + b + ".wav"; }

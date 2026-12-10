@@ -3,60 +3,118 @@
 #include "ui_manager.h"
 #include "hw/display_touch.h"
 #include "hw/audio_codec.h"
+#include "hw/sd_storage.h"
 #include "net/wifi_manager.h"
 #include "net/muse_tts.h"
 #include "settings.h"
 
-static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_ip, *s_scan_btn_lbl;
+static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_kb_title, *s_ip, *s_wifi_stat, *s_sd_stat, *s_scan_btn_lbl;
 static String s_pick_ssid;
 static bool s_scanning = false;
+static lv_timer_t *s_scan_timer;
 
 static lv_obj_t *section(lv_obj_t *p, const char *t) {
   lv_obj_t *l = lv_label_create(p);
   lv_label_set_text(l, t);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
   lv_obj_set_style_text_color(l, COL_MUSE, 0);
+  lv_obj_set_style_pad_top(l, 10, 0);
   return l;
 }
 
-static lv_obj_t *slider_row(lv_obj_t *p, const char *name, int mn, int mx, int val, void (*cb)(int)) {
-  lv_obj_t *l = lv_label_create(p);
+static lv_obj_t *info_card(lv_obj_t *p) {
+  lv_obj_t *c = lv_obj_create(p);
+  ui_style_card(c);
+  lv_obj_set_size(c, lv_pct(100), LV_SIZE_CONTENT);
+  lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_t *l = lv_label_create(c);
+  lv_obj_set_width(l, lv_pct(100));
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  return l;
+}
+
+struct SliderCtx { void (*cb)(int); lv_obj_t *val; const char *unit; };
+
+static void slider_label(const SliderCtx *c, int v) { lv_label_set_text_fmt(c->val, "%d%s", v, c->unit); }
+
+// Card with name + live value on top and a thick, easy-to-grab slider underneath.
+static void slider_row(lv_obj_t *p, const char *name, int mn, int mx, int val, const char *unit, void (*cb)(int)) {
+  lv_obj_t *card = lv_obj_create(p);
+  ui_style_card(card);
+  lv_obj_set_size(card, lv_pct(100), 84);
+  lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_style_pad_hor(card, 18, 0);
+
+  lv_obj_t *l = lv_label_create(card);
   lv_label_set_text(l, name);
-  lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
-  lv_obj_t *s = lv_slider_create(p);
-  lv_obj_set_width(s, lv_pct(92));
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  lv_obj_align(l, LV_ALIGN_TOP_LEFT, 0, -2);
+  lv_obj_t *v = lv_label_create(card);
+  lv_obj_set_style_text_font(v, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_color(v, COL_MUSE, 0);
+  lv_obj_align(v, LV_ALIGN_TOP_RIGHT, 0, -2);
+
+  lv_obj_t *s = lv_slider_create(card);
+  lv_obj_set_size(s, lv_pct(100), 14);
+  lv_obj_align(s, LV_ALIGN_BOTTOM_MID, 0, -6);
   lv_slider_set_range(s, mn, mx);
   lv_slider_set_value(s, val, LV_ANIM_OFF);
+  lv_obj_set_style_bg_color(s, COL_CARD2, LV_PART_MAIN);
   lv_obj_set_style_bg_color(s, COL_MUSE, LV_PART_INDICATOR);
-  lv_obj_set_style_bg_color(s, COL_MUSE, LV_PART_KNOB);
-  lv_obj_set_ext_click_area(s, 12);
+  lv_obj_set_style_bg_color(s, COL_TEXT, LV_PART_KNOB);
+  lv_obj_set_style_pad_all(s, 9, LV_PART_KNOB);   // bigger knob = bigger touch target
+  lv_obj_set_ext_click_area(s, 14);
+
+  SliderCtx *ctx = new SliderCtx{cb, v, unit};
+  slider_label(ctx, val);
   lv_obj_add_event_cb(s, [](lv_event_t *e) {
-    auto f = (void (*)(int))lv_event_get_user_data(e);
-    f(lv_slider_get_value(lv_event_get_target_obj(e)));
-  }, LV_EVENT_VALUE_CHANGED, (void *)cb);
+    SliderCtx *c = (SliderCtx *)lv_event_get_user_data(e);
+    int x = lv_slider_get_value(lv_event_get_target_obj(e));
+    slider_label(c, x);
+    c->cb(x);
+  }, LV_EVENT_VALUE_CHANGED, ctx);
   lv_obj_add_event_cb(s, [](lv_event_t *) { settings_save(); }, LV_EVENT_RELEASED, nullptr);
-  return s;
 }
 
 static void fill_wifi(const std::vector<ScanItem> &items) {
   lv_obj_clean(s_wifi_list);
+  if (items.empty()) {
+    lv_obj_t *l = lv_label_create(s_wifi_list);
+    lv_label_set_text(l, "No networks found");
+    lv_obj_set_style_text_color(l, COL_DIM, 0);
+  }
   for (auto &it : items) {
     lv_obj_t *b = lv_button_create(s_wifi_list);
-    lv_obj_set_size(b, lv_pct(100), 40);
+    lv_obj_set_size(b, lv_pct(100), UI_BTN_H);
     lv_obj_set_style_bg_color(b, COL_CARD, 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, COL_CARD2, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(b, 18, 0);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_pad_hor(b, 16, 0);
+
     lv_obj_t *l = lv_label_create(b);
-    const char *bars = it.rssi > -60 ? "|||" : it.rssi > -75 ? "||." : "|..";
-    lv_label_set_text_fmt(l, "%s %s  %s", it.secure ? LV_SYMBOL_EYE_CLOSE : " ", it.ssid.c_str(), bars);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_14, 0);
+    lv_label_set_text(l, (it.ssid + (it.secure ? "" : "  (open)")).c_str());
+    lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+    lv_obj_set_width(l, UI_CONTENT_W - 32 - 50);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *sig = lv_label_create(b);
+    lv_label_set_text(sig, LV_SYMBOL_WIFI);
+    lv_obj_set_style_text_color(sig, it.rssi > -60 ? COL_OK : it.rssi > -75 ? COL_WARN : COL_REC, 0);
+    lv_obj_align(sig, LV_ALIGN_RIGHT_MID, 0, 0);
+
     String *ssid = new String(it.ssid);
-    bool secure = it.secure;
-    lv_obj_set_user_data(b, (void *)(uintptr_t)secure);
+    lv_obj_set_user_data(b, (void *)(uintptr_t)it.secure);
     lv_obj_add_event_cb(b, [](lv_event_t *e) {
       String *s = (String *)lv_event_get_user_data(e);
       s_pick_ssid = *s;
       bool sec = (uintptr_t)lv_obj_get_user_data(lv_event_get_target_obj(e));
       if (!sec) { wifi_join(s_pick_ssid, ""); ui_toast("Connecting..."); return; }
       lv_textarea_set_text(s_pw, "");
+      lv_label_set_text_fmt(s_kb_title, "Password for %s", s_pick_ssid.c_str());
       lv_obj_remove_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
     }, LV_EVENT_CLICKED, ssid);
     lv_obj_add_event_cb(b, [](lv_event_t *e) { delete (String *)lv_event_get_user_data(e); }, LV_EVENT_DELETE, ssid);
@@ -73,26 +131,46 @@ static void scan_poll(lv_timer_t *t) {
   }
 }
 
-static lv_timer_t *s_scan_timer;
+static void kb_join() {
+  wifi_join(s_pick_ssid, lv_textarea_get_text(s_pw));
+  ui_toast("Saved - connecting");
+  lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void status_refresh(lv_timer_t *t) {
+  if (t && ui_current_page() != 3) return;
+  if (wifi_connected())
+    lv_label_set_text_fmt(s_wifi_stat, "Connected to %s\n%s   %d dBm", wifi_ssid().c_str(), wifi_ip().c_str(), wifi_rssi());
+  else if (wifi_ap_mode())
+    lv_label_set_text_fmt(s_wifi_stat, "Not connected.\nSetup hotspot \"%s\" is on.", wifi_ap_ssid().c_str());
+  else
+    lv_label_set_text(s_wifi_stat, "Connecting...");
+
+  if (sd_ready()) lv_label_set_text_fmt(s_sd_stat, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
+  else lv_label_set_text(s_sd_stat, "No SD card detected");
+
+  if (wifi_ap_mode() && !wifi_connected())
+    lv_label_set_text_fmt(s_ip, "Join the hotspot, then open\nhttp://%s", wifi_ip().c_str());
+  else
+    lv_label_set_text_fmt(s_ip, "Web portal: http://%s\nPaste the Muse cookie, TTS URL and API key there.", wifi_ip().c_str());
+}
 
 void scr_settings_build(lv_obj_t *page) {
   lv_obj_t *c = lv_obj_create(page);
   lv_obj_remove_style_all(c);
-  lv_obj_set_size(c, LCD_W - 2 * UI_SAFE, LCD_H - UI_STATUS_H - UI_SAFE);
-  lv_obj_align(c, LV_ALIGN_TOP_MID, 0, UI_STATUS_H + 4);
+  lv_obj_set_size(c, UI_CONTENT_W, UI_CONTENT_H);
+  lv_obj_set_pos(c, UI_PAD, UI_CONTENT_Y);
   lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(c, 10, 0);
-  lv_obj_set_style_pad_bottom(c, 40, 0);
+  lv_obj_set_style_pad_row(c, 12, 0);
+  lv_obj_set_style_pad_bottom(c, 16, 0);
   lv_obj_set_scroll_dir(c, LV_DIR_VER);
 
+  ui_heading(c, "Settings");
+
   section(c, "Wi-Fi");
-  lv_obj_t *scan = lv_button_create(c);
-  lv_obj_set_size(scan, lv_pct(100), 40);
-  lv_obj_set_style_bg_color(scan, COL_MUSE, 0);
-  s_scan_btn_lbl = lv_label_create(scan);
-  lv_label_set_text(s_scan_btn_lbl, LV_SYMBOL_REFRESH "  Scan Wi-Fi");
-  lv_obj_set_style_text_color(s_scan_btn_lbl, COL_BG, 0);
-  lv_obj_center(s_scan_btn_lbl);
+  s_wifi_stat = info_card(c);
+  lv_obj_t *scan = ui_btn(c, lv_pct(100), UI_BTN_H, COL_MUSE, LV_SYMBOL_REFRESH "  Scan Wi-Fi", COL_BG, &lv_font_montserrat_20);
+  s_scan_btn_lbl = lv_obj_get_child(scan, 0);
   lv_obj_add_event_cb(scan, [](lv_event_t *) {
     if (s_scanning) return;
     s_scanning = true;
@@ -107,30 +185,22 @@ void scr_settings_build(lv_obj_t *page) {
   lv_obj_remove_style_all(s_wifi_list);
   lv_obj_set_size(s_wifi_list, lv_pct(100), LV_SIZE_CONTENT);
   lv_obj_set_flex_flow(s_wifi_list, LV_FLEX_FLOW_COLUMN);
-  lv_obj_set_style_pad_row(s_wifi_list, 6, 0);
+  lv_obj_set_style_pad_row(s_wifi_list, 8, 0);
 
-  section(c, "Hardware & Audio");
-  slider_row(c, "Brightness", 10, 100, g_cfg.brightness, [](int v) { g_cfg.brightness = v; display_set_brightness(v); });
-  slider_row(c, "Speaker volume", 0, 100, g_cfg.speaker_vol, [](int v) { g_cfg.speaker_vol = v; audio_set_volume(v); });
-  slider_row(c, "Mic gain", 0, 10, g_cfg.mic_gain, [](int v) { g_cfg.mic_gain = v; audio_set_mic_gain(v); });
-  slider_row(c, "Auto-nap (s, 0 = never)", 0, 300, g_cfg.nap_timeout, [](int v) { g_cfg.nap_timeout = v; });
+  section(c, "Display & Audio");
+  slider_row(c, "Brightness", 10, 100, g_cfg.brightness, "%", [](int v) { g_cfg.brightness = v; display_set_brightness(v); });
+  slider_row(c, "Speaker volume", 0, 100, g_cfg.speaker_vol, "%", [](int v) { g_cfg.speaker_vol = v; audio_set_volume(v); });
+  slider_row(c, "Mic gain", 0, 10, g_cfg.mic_gain, "", [](int v) { g_cfg.mic_gain = v; audio_set_mic_gain(v); });
+  slider_row(c, "Auto-nap (0 = never)", 0, 300, g_cfg.nap_timeout, " s", [](int v) { g_cfg.nap_timeout = v; });
+
+  section(c, "Storage");
+  s_sd_stat = info_card(c);
+  lv_obj_t *sd = ui_btn(c, lv_pct(100), UI_BTN_H, COL_CARD2, LV_SYMBOL_SD_CARD "  Check SD card", COL_TEXT, &lv_font_montserrat_20);
+  lv_obj_add_event_cb(sd, [](lv_event_t *) { sd_request_mount(); ui_toast("Checking SD card..."); }, LV_EVENT_CLICKED, nullptr);
 
   section(c, "Services");
-  s_ip = lv_label_create(c);
-  lv_obj_set_width(s_ip, lv_pct(100));
-  lv_label_set_long_mode(s_ip, LV_LABEL_LONG_WRAP);
-  lv_obj_set_style_text_font(s_ip, &lv_font_montserrat_14, 0);
-  lv_timer_create([](lv_timer_t *) {
-    lv_label_set_text_fmt(s_ip, "Web portal: http://%s\nPaste Muse cookie, TTS URL and API key there.", wifi_ip().c_str());
-  }, 2000, nullptr);
-
-  lv_obj_t *tts = lv_button_create(c);
-  lv_obj_set_size(tts, lv_pct(100), 40);
-  lv_obj_set_style_bg_color(tts, COL_SPEAK, 0);
-  lv_obj_t *tl = lv_label_create(tts);
-  lv_label_set_text(tl, LV_SYMBOL_VOLUME_MAX "  Test TTS Voice");
-  lv_obj_set_style_text_color(tl, COL_BG, 0);
-  lv_obj_center(tl);
+  s_ip = info_card(c);
+  lv_obj_t *tts = ui_btn(c, lv_pct(100), UI_BTN_H, COL_SPEAK, LV_SYMBOL_VOLUME_MAX "  Test TTS voice", COL_BG, &lv_font_montserrat_20);
   lv_obj_add_event_cb(tts, [](lv_event_t *) {
     xTaskCreatePinnedToCore([](void *) {
       bool ok = tts_speak("Hello! This is your Muse buddy, speaking through the local text to speech server.");
@@ -139,29 +209,47 @@ void scr_settings_build(lv_obj_t *page) {
     }, "tts_test", 16384, nullptr, 3, nullptr, CORE_NET);
   }, LV_EVENT_CLICKED, nullptr);
 
-  // Password keyboard modal (full screen)
+  lv_timer_create(status_refresh, 1500, nullptr);
+  status_refresh(nullptr);
+
+  // Password entry (full screen, above the tab bar)
   s_kb_modal = lv_obj_create(lv_layer_top());
   lv_obj_remove_style_all(s_kb_modal);
   lv_obj_set_size(s_kb_modal, LCD_W, LCD_H);
   lv_obj_set_style_bg_color(s_kb_modal, COL_BG, 0);
   lv_obj_set_style_bg_opa(s_kb_modal, LV_OPA_COVER, 0);
   lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+
+  lv_obj_t *cancel = ui_btn(s_kb_modal, 120, 50, COL_CARD2, "Cancel", COL_TEXT, &lv_font_montserrat_16);
+  lv_obj_set_pos(cancel, 40, 22);
+  lv_obj_add_event_cb(cancel, [](lv_event_t *) { lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN); }, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *join = ui_btn(s_kb_modal, 140, 50, COL_MUSE, "Connect", COL_BG, &lv_font_montserrat_16);
+  lv_obj_set_pos(join, LCD_W - 40 - 140, 22);
+  lv_obj_add_event_cb(join, [](lv_event_t *) { kb_join(); }, LV_EVENT_CLICKED, nullptr);
+
+  s_kb_title = lv_label_create(s_kb_modal);
+  lv_obj_set_width(s_kb_title, UI_CONTENT_W);
+  lv_label_set_long_mode(s_kb_title, LV_LABEL_LONG_DOT);
+  lv_obj_set_style_text_font(s_kb_title, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_color(s_kb_title, COL_DIM, 0);
+  lv_obj_set_pos(s_kb_title, UI_PAD, 88);
+
   s_pw = lv_textarea_create(s_kb_modal);
   lv_textarea_set_one_line(s_pw, true);
   lv_textarea_set_password_mode(s_pw, false);
   lv_textarea_set_placeholder_text(s_pw, "Wi-Fi password");
-  lv_obj_set_size(s_pw, LCD_W - 2 * UI_SAFE - 20, 48);
-  lv_obj_align(s_pw, LV_ALIGN_TOP_MID, 0, UI_STATUS_H + 30);
+  lv_obj_set_style_text_font(s_pw, &lv_font_montserrat_20, 0);
+  lv_obj_set_size(s_pw, UI_CONTENT_W, 56);
+  lv_obj_set_pos(s_pw, UI_PAD, 116);
+
   s_kb = lv_keyboard_create(s_kb_modal);
-  lv_obj_set_size(s_kb, LCD_W - 16, 240);
-  lv_obj_align(s_kb, LV_ALIGN_BOTTOM_MID, 0, -UI_SAFE + 6);
+  lv_obj_set_size(s_kb, UI_CONTENT_W, 252);
+  lv_obj_set_pos(s_kb, UI_PAD, LCD_H - 252 - 22);
   lv_keyboard_set_textarea(s_kb, s_pw);
+  lv_obj_set_style_text_font(s_kb, &lv_font_montserrat_20, LV_PART_ITEMS);
   lv_obj_add_event_cb(s_kb, [](lv_event_t *e) {
     lv_event_code_t c = lv_event_get_code(e);
-    if (c == LV_EVENT_READY) {
-      wifi_join(s_pick_ssid, lv_textarea_get_text(s_pw));
-      ui_toast("Saved - connecting");
-      lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
-    } else if (c == LV_EVENT_CANCEL) lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+    if (c == LV_EVENT_READY) kb_join();
+    else if (c == LV_EVENT_CANCEL) lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
   }, LV_EVENT_ALL, nullptr);
 }

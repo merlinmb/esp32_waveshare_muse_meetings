@@ -135,7 +135,7 @@ bool meetings_push_bookmark(const String &base, uint32_t offset_s, const String 
 
 String meetings_summary(const String &base) {
   JsonDocument d(psram_alloc());
-  if (sd_sidecar_load(base, d) && !(d["summary"] | "").isEmpty()) {
+  if (sd_sidecar_load(base, d) && !String(d["summary"] | "").isEmpty()) {
     String out = d["summary"].as<String>();
     if (d["action_items"].is<JsonArray>()) {
       out += "\n\nAction items:";

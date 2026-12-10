@@ -59,18 +59,42 @@ void settings_save() {
   p.end();
 }
 
+// Compile-time defaults from secrets.h (SECRET_WIFI_* or the older WIFI_SSID / WIFI_PASS names).
+#if defined(SECRET_WIFI_SSID)
+#define DEFAULT_WIFI_SSID SECRET_WIFI_SSID
+#define DEFAULT_WIFI_PASS SECRET_WIFI_PASS
+#elif defined(WIFI_SSID)
+#define DEFAULT_WIFI_SSID WIFI_SSID
+#define DEFAULT_WIFI_PASS WIFI_PASS
+#endif
+#ifndef SECRET_AP_SSID
+#define SECRET_AP_SSID "MuseBuddy-Setup"
+#endif
+#ifndef SECRET_AP_PASS
+#define SECRET_AP_PASS ""
+#endif
+
+bool wifi_secret_creds(String &ssid, String &pass) {
+#ifdef DEFAULT_WIFI_SSID
+  ssid = DEFAULT_WIFI_SSID;
+  pass = DEFAULT_WIFI_PASS;
+#else
+  ssid = ""; pass = "";
+#endif
+  return !ssid.isEmpty();
+}
+
+void wifi_ap_creds(String &ssid, String &pass) {
+  ssid = SECRET_AP_SSID;
+  pass = SECRET_AP_PASS;
+}
+
 bool wifi_creds_get(int idx, String &ssid, String &pass) {
   Preferences p;
   p.begin("wifi", true);
   ssid = p.getString(("s" + String(idx)).c_str(), "");
   pass = p.getString(("p" + String(idx)).c_str(), "");
   p.end();
-  if (ssid.isEmpty() && idx == 0) {
-#ifdef SECRET_WIFI_SSID
-    ssid = SECRET_WIFI_SSID;
-    pass = SECRET_WIFI_PASS;
-#endif
-  }
   return !ssid.isEmpty();
 }
 

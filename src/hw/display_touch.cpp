@@ -12,34 +12,54 @@ static uint8_t s_tca_out = 0xFF;
 static uint32_t s_last_touch = 0;
 static bool s_touch_v2 = false;
 
+static SemaphoreHandle_t s_i2c_mx;
+
+// One I2C bus shared by touch, IMU, PMU, RTC, codec and the IO expander across several tasks.
+void i2c_lock() { if (s_i2c_mx) xSemaphoreTakeRecursive(s_i2c_mx, portMAX_DELAY); }
+void i2c_unlock() { if (s_i2c_mx) xSemaphoreGiveRecursive(s_i2c_mx); }
+
 bool i2c_probe(uint8_t addr) {
+  i2c_lock();
   Wire.beginTransmission(addr);
-  return Wire.endTransmission() == 0;
+  bool ok = Wire.endTransmission() == 0;
+  i2c_unlock();
+  return ok;
 }
 void i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val) {
+  i2c_lock();
   Wire.beginTransmission(addr);
   Wire.write(reg);
   Wire.write(val);
   Wire.endTransmission();
+  i2c_unlock();
 }
 bool i2c_read_reg(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len) {
+  i2c_lock();
+  bool ok = false;
   Wire.beginTransmission(addr);
   Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((int)addr, (int)len) != (int)len) return false;
-  for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
-  return true;
+  if (Wire.endTransmission(false) == 0 && Wire.requestFrom((int)addr, (int)len) == (int)len) {
+    for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
+    ok = true;
+  }
+  i2c_unlock();
+  return ok;
 }
 
 void tca_set(uint8_t pin, bool level) {
+  i2c_lock();
   if (level) s_tca_out |= (1 << pin); else s_tca_out &= ~(1 << pin);
   i2c_write_reg(ADDR_TCA9554, 0x01, s_tca_out);
+  i2c_unlock();
 }
 
 static void tca_init() {
-  i2c_write_reg(ADDR_TCA9554, 0x03, 0x00);  // all outputs
-  s_tca_out = (1 << EXIO_SD_CS);
+  // Only the pins this firmware drives are outputs; the rest stay high-impedance inputs.
+  const uint8_t out_mask = (1 << EXIO_LCD_RST) | (1 << EXIO_TOUCH_RST) | (1 << EXIO_LCD_PWR) |
+                           (1 << EXIO_PA_EN) | (1 << EXIO_SD_CS);
+  s_tca_out = (1 << EXIO_SD_CS);  // SD card DAT3/CS must idle high for SD-bus mode
   i2c_write_reg(ADDR_TCA9554, 0x01, s_tca_out);
+  i2c_write_reg(ADDR_TCA9554, 0x03, (uint8_t)~out_mask);
 }
 
 static bool touch_read(int16_t &x, int16_t &y) {
@@ -97,6 +117,7 @@ void display_power(bool on) {
 }
 
 bool display_touch_begin() {
+  s_i2c_mx = xSemaphoreCreateRecursiveMutex();
   Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
   if (!i2c_probe(ADDR_TCA9554)) { Serial.println("TCA9554 missing"); return false; }
   tca_init();
@@ -129,17 +150,34 @@ bool display_touch_begin() {
   const uint32_t buf_px = LCD_W * 60;
   void *b1 = heap_caps_malloc(buf_px * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
   void *b2 = heap_caps_malloc(buf_px * sizeof(lv_color_t), MALLOC_CAP_SPIRAM);
-  if (!b1 || !b2) { Serial.println("LVGL buffer alloc failed"); return false; }
+  if (!b1 || !b2) {
+    Serial.println("LVGL buffer allocation failed");
+    heap_caps_free(b1);
+    heap_caps_free(b2);
+    return false;
+  }
   lv_display_t *d = lv_display_create(LCD_W, LCD_H);
+  if (!d) { Serial.println("LVGL display creation failed"); return false; }
   lv_display_set_flush_cb(d, flush_cb);
+  // QSPI AMOLED controllers only accept even start / odd end coordinates; unaligned partial
+  // updates leave stale pixels (the "remnants" seen next to animated widgets).
+  lv_display_add_event_cb(d, [](lv_event_t *e) {
+    lv_area_t *a = lv_event_get_invalidated_area(e);
+    a->x1 &= ~1;
+    a->y1 &= ~1;
+    a->x2 |= 1;
+    a->y2 |= 1;
+  }, LV_EVENT_INVALIDATE_AREA, nullptr);
   lv_display_set_buffers(d, b1, b2, buf_px * sizeof(lv_color_t), LV_DISPLAY_RENDER_MODE_PARTIAL);
   lv_display_set_color_format(d, LV_COLOR_FORMAT_RGB565);
 
   lv_indev_t *in = lv_indev_create();
+  if (!in) { Serial.println("LVGL input device creation failed"); return false; }
   lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(in, touch_cb);
 
   g_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
+  if (!g_lvgl_mutex) { Serial.println("LVGL mutex creation failed"); return false; }
   s_last_touch = millis();
   return true;
 }

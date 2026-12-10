@@ -7,6 +7,8 @@ extern SemaphoreHandle_t g_lvgl_mutex;
 extern PanelRev g_panel_rev;
 
 bool i2c_probe(uint8_t addr);
+void i2c_lock();                         // recursive; wrap any direct Wire / PMU access
+void i2c_unlock();
 void i2c_write_reg(uint8_t addr, uint8_t reg, uint8_t val);
 bool i2c_read_reg(uint8_t addr, uint8_t reg, uint8_t *buf, size_t len);
 

@@ -16,7 +16,7 @@ static const char *state_name(MuseState s) {
     case MuseState::Thinking: return "Thinking...";
     case MuseState::Speaking: return "Speaking";
     case MuseState::Sleeping: return "Zzz";
-    default: return "Hold to talk";
+    default: return "Ready";
   }
 }
 
@@ -40,11 +40,16 @@ static void avatar_event(lv_event_t *e) {
 }
 
 static void tick(lv_timer_t *) {
+  static MuseState last_st = (MuseState)255;
   MuseState st = muse_state();
-  lv_label_set_text(s_state_lbl, state_name(st));
-  lv_obj_set_style_text_color(s_state_lbl,
-    st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE : COL_DIM, 0);
-  lv_obj_set_style_bg_color(s_ptt, st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
+  if (st != last_st) {
+    last_st = st;
+    ui_set_text(s_state_lbl, state_name(st));
+    lv_obj_set_style_text_color(s_state_lbl,
+      st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE : COL_DIM, 0);
+    lv_obj_set_style_bg_color(s_ptt, st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
+    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : "Hold to talk");
+  }
 
   static String last;
   String r = muse_last_reply();
@@ -52,7 +57,7 @@ static void tick(lv_timer_t *) {
 
   if (imu_take_shake()) muse_avatar_react(AvatarReaction::Dizzy);
 
-  // BOOT button: push-to-talk here, quick-record toggle on the recorder page (see ui_boot_button)
+  // BOOT button: push-to-talk here, quick-record toggle on the recorder page
   bool b = digitalRead(PIN_BOOT) == LOW;
   if (b != s_boot_prev) {
     s_boot_prev = b;
@@ -62,36 +67,35 @@ static void tick(lv_timer_t *) {
 }
 
 void scr_muse_build(lv_obj_t *page) {
-  lv_obj_t *av = muse_avatar_create(page, 220);
-  lv_obj_align(av, LV_ALIGN_TOP_MID, 0, UI_STATUS_H + 4);
+  const int av_h = 168;
+  lv_obj_t *av = muse_avatar_create(page, LCD_W, av_h);
+  lv_obj_set_pos(av, 0, UI_CONTENT_Y);
   lv_obj_add_event_cb(av, avatar_event, LV_EVENT_ALL, nullptr);
 
   s_state_lbl = lv_label_create(page);
-  lv_obj_set_style_text_font(s_state_lbl, &lv_font_montserrat_16, 0);
-  lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, UI_STATUS_H + 228);
+  lv_obj_set_style_text_font(s_state_lbl, &lv_font_montserrat_20, 0);
+  lv_label_set_text(s_state_lbl, state_name(MuseState::Idle));
+  lv_obj_set_style_text_color(s_state_lbl, COL_DIM, 0);
+  lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, UI_CONTENT_Y + av_h + 4);
 
+  const int card_y = UI_CONTENT_Y + av_h + 34;
+  const int ptt_h = 58;
   lv_obj_t *card = lv_obj_create(page);
   ui_style_card(card);
-  lv_obj_set_size(card, LCD_W - 2 * UI_SAFE - 10, 78);
-  lv_obj_align(card, LV_ALIGN_TOP_MID, 0, UI_STATUS_H + 254);
-  lv_obj_set_style_bg_opa(card, LV_OPA_80, 0);
+  lv_obj_set_size(card, UI_CONTENT_W, UI_CONTENT_BOTTOM - ptt_h - 8 - card_y);
+  lv_obj_set_pos(card, UI_PAD, card_y);
+  lv_obj_set_style_pad_all(card, 10, 0);
   lv_obj_set_scroll_dir(card, LV_DIR_VER);
   s_reply = lv_label_create(card);
   lv_obj_set_width(s_reply, lv_pct(100));
   lv_label_set_long_mode(s_reply, LV_LABEL_LONG_WRAP);
-  lv_obj_set_style_text_font(s_reply, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_font(s_reply, &lv_font_montserrat_16, 0);
   lv_label_set_text(s_reply, "Hold the button and speak to Muse.");
 
-  s_ptt = lv_button_create(page);
-  lv_obj_set_size(s_ptt, 64, 64);
-  lv_obj_set_style_radius(s_ptt, LV_RADIUS_CIRCLE, 0);
-  lv_obj_set_style_bg_color(s_ptt, COL_MUSE, 0);
-  lv_obj_align(s_ptt, LV_ALIGN_BOTTOM_MID, 0, -UI_SAFE + 6);
+  s_ptt = ui_btn(page, UI_CONTENT_W, ptt_h, COL_MUSE, "Hold to talk", COL_BG, &lv_font_montserrat_20);
+  s_ptt_lbl = lv_obj_get_child(s_ptt, 0);
+  lv_obj_set_pos(s_ptt, UI_PAD, UI_CONTENT_BOTTOM - ptt_h);
   lv_obj_add_event_cb(s_ptt, ptt_event, LV_EVENT_ALL, nullptr);
-  s_ptt_lbl = lv_label_create(s_ptt);
-  lv_label_set_text(s_ptt_lbl, LV_SYMBOL_AUDIO);
-  lv_obj_set_style_text_color(s_ptt_lbl, COL_BG, 0);
-  lv_obj_center(s_ptt_lbl);
 
   lv_timer_create(tick, 50, nullptr);
 }

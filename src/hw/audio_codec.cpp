@@ -198,6 +198,7 @@ bool rec_stop() {
   s_wav.write(h, 44);
   s_wav.close();
   uint32_t dur = data / (REC_SAMPLE_RATE * 2);
+  Serial.printf("[rec] saved %s: %u bytes, %u s\n", sd_wav_path(s_base).c_str(), (unsigned)data, (unsigned)dur);
   String end = rtc_iso();
   sd_sidecar_update(s_base, [&](JsonDocument &d) { d["end"] = end; d["duration_s"] = dur; });
   power_set_recording(false);

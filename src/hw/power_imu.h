@@ -15,8 +15,11 @@ void power_shutdown();
 bool imu_take_shake();
 bool imu_take_lift();
 
-// RTC (PCF85063)
+// RTC (PCF85063) holds UTC; the system clock + TZ rule give UK local time (GMT/BST).
 bool rtc_get(struct tm &t);
 void rtc_set(const struct tm &t);
-String rtc_stamp();                  // YYYYMMDD_HHMMSS
-String rtc_iso();                    // YYYY-MM-DDTHH:MM:SS
+bool rtc_load_system_time();         // boot: seed the system clock from the RTC (false if RTC invalid)
+void rtc_store_system_time();        // after NTP: write the system clock (UTC) to the RTC
+bool time_is_set();                  // system clock holds a plausible date
+String rtc_stamp();                  // YYYYMMDD_HHMMSS local, or unsynced_NNNNN when the clock is unset
+String rtc_iso();                    // YYYY-MM-DDTHH:MM:SS local, empty when the clock is unset

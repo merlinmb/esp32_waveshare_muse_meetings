@@ -48,9 +48,12 @@
 #define PIN_BOOT 0
 #define PIN_TOUCH_INT 21
 
+// POSIX TZ rule for the UK: GMT, switching to BST on the last Sundays of March / October
+#define TZ_UK "GMT0BST,M3.5.0/1,M10.5.0"
+
 // ---- UI safe area (55 px glass radius) ----
 #define UI_SAFE 24
-#define UI_STATUS_H 32
+#define UI_STATUS_H 34
 
 enum class PanelRev : uint8_t { V1_SH8601_FT3168, V2_CO5300_CST820 };
 

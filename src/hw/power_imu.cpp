@@ -41,8 +41,20 @@ bool power_begin() {
   return s_pmu_ok;
 }
 
-int power_battery_pct() { return s_pmu_ok && pmu.isBatteryConnect() ? pmu.getBatteryPercent() : -1; }
-bool power_charging() { return s_pmu_ok && pmu.isCharging(); }
+int power_battery_pct() {
+  if (!s_pmu_ok) return -1;
+  i2c_lock();
+  int v = pmu.isBatteryConnect() ? pmu.getBatteryPercent() : -1;
+  i2c_unlock();
+  return v;
+}
+bool power_charging() {
+  if (!s_pmu_ok) return false;
+  i2c_lock();
+  bool c = pmu.isCharging();
+  i2c_unlock();
+  return c;
+}
 void power_note_activity() { s_activity = millis(); }
 bool power_is_napping() { return s_nap; }
 void power_set_recording(bool r) { s_rec = r; if (r) power_note_activity(); }
@@ -51,7 +63,7 @@ bool imu_take_lift() { bool v = s_lift; s_lift = false; return v; }
 
 void power_shutdown() {
   sd_unmount();
-  if (s_pmu_ok) pmu.shutdown();
+  if (s_pmu_ok) { i2c_lock(); pmu.shutdown(); i2c_unlock(); }
 }
 
 static bool imu_read_mag(float &mag) {
@@ -110,14 +122,16 @@ void power_task(void *) {
 
     if (s_pmu_ok && millis() - lastPmu > 100) {
       lastPmu = millis();
+      i2c_lock();
       pmu.getIrqStatus();
-      if (pmu.isPekeyLongPressIRQ()) { pmu.clearIrqStatus(); power_shutdown(); }
-      if (pmu.isPekeyShortPressIRQ()) {
-        pmu.clearIrqStatus();
+      bool longPress = pmu.isPekeyLongPressIrq(), shortPress = pmu.isPekeyShortPressIrq();
+      pmu.clearIrqStatus();
+      i2c_unlock();
+      if (longPress) power_shutdown();
+      if (shortPress) {
         enter_nap();
         wake();
       }
-      pmu.clearIrqStatus();
     }
 
     if (!s_nap && !s_rec && !audio_is_busy() && g_cfg.nap_timeout > 0 &&
@@ -145,20 +159,68 @@ bool rtc_get(struct tm &t) {
 }
 
 void rtc_set(const struct tm &t) {
+  i2c_lock();
   Wire.beginTransmission(ADDR_PCF85063);
   Wire.write(0x04);
   Wire.write(dec2bcd(t.tm_sec)); Wire.write(dec2bcd(t.tm_min)); Wire.write(dec2bcd(t.tm_hour));
   Wire.write(dec2bcd(t.tm_mday)); Wire.write(t.tm_wday); Wire.write(dec2bcd(t.tm_mon + 1));
   Wire.write(dec2bcd(t.tm_year - 100));
   Wire.endTransmission();
+  i2c_unlock();
+}
+
+// Seconds since 1970 for a broken-down UTC time (newlib has no timegm).
+static time_t utc_epoch(const struct tm &t) {
+  int y = t.tm_year + 1900, m = t.tm_mon + 1;
+  y -= m <= 2;
+  int era = (y >= 0 ? y : y - 399) / 400;
+  unsigned yoe = y - era * 400;
+  unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + t.tm_mday - 1;
+  unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  long days = era * 146097L + (long)doe - 719468;
+  return days * 86400L + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+}
+
+bool time_is_set() { return time(nullptr) > 1704067200; }  // after 2024-01-01
+
+// The RTC always holds UTC; local (UK) time comes from the TZ rule applied to the system clock.
+bool rtc_load_system_time() {
+  struct tm t;
+  if (!rtc_get(t) || t.tm_year < 124) return false;
+  struct timeval tv = {utc_epoch(t), 0};
+  settimeofday(&tv, nullptr);
+  return true;
+}
+
+void rtc_store_system_time() {
+  if (!time_is_set()) return;
+  time_t n = time(nullptr);
+  struct tm t;
+  gmtime_r(&n, &t);
+  rtc_set(t);
 }
 
 static String fmt(const char *f) {
+  if (!time_is_set()) return "";
+  time_t n = time(nullptr);
   struct tm t;
-  if (!rtc_get(t)) { time_t n = time(nullptr); localtime_r(&n, &t); }
+  localtime_r(&n, &t);
   char buf[32];
   strftime(buf, sizeof buf, f, &t);
   return buf;
 }
-String rtc_stamp() { return fmt("%Y%m%d_%H%M%S"); }
+
+// Without a valid clock, recordings get a sortable "unsynced_NNNNN" name instead of a bogus 1970 date.
+String rtc_stamp() {
+  String s = fmt("%Y%m%d_%H%M%S");
+  if (s.length()) return s;
+  Preferences p;
+  p.begin("rec", false);
+  uint32_t n = p.getUInt("seq", 0) + 1;
+  p.putUInt("seq", n);
+  p.end();
+  char b[24];
+  snprintf(b, sizeof b, "unsynced_%05u", (unsigned)n);
+  return b;
+}
 String rtc_iso() { return fmt("%Y-%m-%dT%H:%M:%S"); }

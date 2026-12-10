@@ -1,5 +1,7 @@
 #include "web_portal.h"
 #include <WebServer.h>
+#include <DNSServer.h>
+#include <WiFi.h>
 #include <SD_MMC.h>
 #include <ArduinoJson.h>
 #include "settings.h"
@@ -33,10 +35,54 @@ static String field(const char *name, const char *label, const String &val, bool
 }
 
 
+static const char SCAN_JS[] PROGMEM = R"HTML(<button type=button onclick=scan()>Scan networks</button><ul id=nets></ul>
+<script>
+function scan(){document.getElementById('nets').textContent='Scanning...';poll()}
+function poll(){fetch('/scan').then(function(r){return r.json()}).then(function(d){
+if(d.scanning){setTimeout(poll,1500);return}
+var u=document.getElementById('nets');u.textContent=d.nets.length?'':'No networks found';
+d.nets.forEach(function(n){var li=document.createElement('li'),a=document.createElement('a');
+a.href='#';a.textContent=n.ssid+(n.secure?'':' (open)')+'  '+n.rssi+' dBm';
+a.onclick=function(){document.querySelector('[name=ssid]').value=n.ssid;document.querySelector('[name=pass]').focus();return false};
+li.appendChild(a);u.appendChild(li)})}).catch(function(){setTimeout(poll,3000)})}
+scan();
+</script>)HTML";
+
+static bool s_scan_pending = false;
+static uint32_t s_scan_t0 = 0;
+
+// Async scan for the portal page: the first call starts a scan, later calls poll until it finishes.
+static void handle_scan() {
+  JsonDocument doc;
+  std::vector<ScanItem> items;
+  if (!s_scan_pending) {
+    wifi_scan_start();
+    s_scan_pending = true;
+    s_scan_t0 = millis();
+    doc["scanning"] = true;
+  } else if (wifi_scan_done(items) || millis() - s_scan_t0 > 15000) {
+    s_scan_pending = false;
+    doc["scanning"] = false;
+    JsonArray nets = doc["nets"].to<JsonArray>();
+    for (auto &it : items) {
+      JsonObject o = nets.add<JsonObject>();
+      o["ssid"] = it.ssid;
+      o["rssi"] = it.rssi;
+      o["secure"] = it.secure;
+    }
+  } else {
+    doc["scanning"] = true;
+  }
+  String out;
+  serializeJson(doc, out);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", out);
+}
+
 static void handle_root() {
   String h = FPSTR(PAGE_HEAD);
   h += "<p class=card>IP: " + wifi_ip() + (wifi_ap_mode() ? " (setup AP)" : "") + "</p><form method=post action=/save>";
-  h += "<h2>Wi-Fi</h2>" + field("ssid", "SSID", "") + field("pass", "Password", "");
+  h += "<h2>Wi-Fi</h2>" + String(FPSTR(SCAN_JS)) + field("ssid", "SSID", "") + field("pass", "Password", "");
   h += "<h2>Muse</h2>" + field("cookie", "Session cookie (blank = keep current)", "", true);
   h += "<h2>Text-to-speech</h2>" + field("tts_url", "TTS URL (/v1/audio/speech)", g_cfg.tts_url) +
        field("tts_model", "Model", g_cfg.tts_model) + field("tts_voice", "Voice", g_cfg.tts_voice) +
@@ -76,12 +122,34 @@ static void handle_download() {
   f.close();
 }
 
-static void web_task(void *) {
-  server.on("/", HTTP_GET, handle_root);
-  server.on("/save", HTTP_POST, handle_save);
-  server.on("/dl", HTTP_GET, handle_download);
-  server.begin();
-  for (;;) { server.handleClient(); vTaskDelay(pdMS_TO_TICKS(5)); }
+// Captive portal: while the setup AP is up, answer every DNS lookup with our IP and redirect unknown
+// URLs to the setup page so phones open it automatically after joining.
+static void handle_not_found() {
+  if (wifi_ap_mode()) {
+    server.sendHeader("Location", "http://" + wifi_ip() + "/");
+    server.send(302, "text/plain", "");
+  } else {
+    server.send(404, "text/plain", "not found");
+  }
 }
 
-void web_portal_begin() { xTaskCreatePinnedToCore(web_task, "web", 8192, nullptr, 1, nullptr, CORE_NET); }
+static void web_task(void *) {
+  static DNSServer dns;
+  bool dns_on = false;
+  server.on("/", HTTP_GET, handle_root);
+  server.on("/scan", HTTP_GET, handle_scan);
+  server.on("/save", HTTP_POST, handle_save);
+  server.on("/dl", HTTP_GET, handle_download);
+  server.onNotFound(handle_not_found);
+  server.begin();
+  for (;;) {
+    bool ap = wifi_ap_mode();
+    if (ap && !dns_on) { dns.start(53, "*", WiFi.softAPIP()); dns_on = true; }
+    else if (!ap && dns_on) { dns.stop(); dns_on = false; }
+    if (dns_on) dns.processNextRequest();
+    server.handleClient();
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void web_portal_begin() { xTaskCreatePinnedToCore(web_task, "web", 10240, nullptr, 1, nullptr, CORE_NET); }

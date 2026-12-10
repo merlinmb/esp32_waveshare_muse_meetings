@@ -1,5 +1,7 @@
 #pragma once
 #include <Arduino.h>
+#include <ArduinoJson.h>
+#include <functional>
 #include <vector>
 
 enum class SyncState : uint8_t { None, Queued, Synced, Error };
@@ -11,7 +13,8 @@ struct RecInfo {
   SyncState sync = SyncState::None;
 };
 
-bool sd_begin();
+bool sd_begin();                                // mounts + starts a watcher that retries until a card appears
+void sd_request_mount();                        // ask the watcher to try mounting now (non-blocking)
 void sd_unmount();
 bool sd_ready();
 uint64_t sd_free_bytes();
@@ -22,8 +25,8 @@ bool sd_delete_recording(const String &base);
 String sd_read_text(const String &path);
 bool sd_write_text(const String &path, const String &txt);
 // Sidecar helpers
-bool sd_sidecar_update(const String &base, std::function<void(class JsonDocument &)> fn);
-bool sd_sidecar_load(const String &base, class JsonDocument &doc);
+bool sd_sidecar_update(const String &base, std::function<void(JsonDocument &)> fn);
+bool sd_sidecar_load(const String &base, JsonDocument &doc);
 bool sd_queue_add(const String &base);          // adds to /sync_queue.json
 bool sd_queue_pop(String &base);                // peek+remove first
 size_t sd_queue_size();
