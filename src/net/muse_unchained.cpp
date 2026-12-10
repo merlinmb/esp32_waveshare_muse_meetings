@@ -773,6 +773,5 @@ static void muse_task(void *) {
 void muse_begin() {
   status_mx();
   s_q = xQueueCreate(4, sizeof(Job));
-  muse_pair_begin();
   xTaskCreatePinnedToCore(muse_task, "muse", 32768, nullptr, 3, nullptr, CORE_NET);
 }

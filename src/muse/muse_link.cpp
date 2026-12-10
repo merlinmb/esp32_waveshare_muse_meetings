@@ -12,6 +12,17 @@
 #define MAX_RESPONSE_BYTES (1024 * 1024)
 #define MAX_INBOUND_MESSAGE (4 * 1024 * 1024)
 
+// Internal RAM as hardware AES sees it: it needs a DMA-capable internal block per encrypted frame.
+static String heap_report() {
+  char b[120];
+  snprintf(b, sizeof b, "internal free %u, largest DMA block %u, lowest ever %u, task stack left %u",
+           (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+           (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+  return b;
+}
+
 static int64_t random_chunk_id() {
   uint64_t v;
   esp_fill_random(&v, sizeof v);
@@ -298,21 +309,22 @@ bool MuseLink::sendRequest(Stream &s, const char *method, const String &path, co
     return sendService(s.svc, frame_request(s.id, method, path, h, body, len, true));
   // large upload: open the stream, then send the body in parts
   uint32_t t0 = millis();
-  Serial.printf("[link] uploading %u bytes to %s (RSSI %d dBm, power save %s)\n", (unsigned)len, path.c_str(),
-                WiFi.RSSI(), WiFi.getSleep() ? "on" : "off");
+  Serial.printf("[link] uploading %u bytes to %s (RSSI %d dBm, power save %s; %s)\n", (unsigned)len, path.c_str(),
+                WiFi.RSSI(), WiFi.getSleep() ? "on" : "off", heap_report().c_str());
   if (!sendService(s.svc, frame_request(s.id, method, path, h, nullptr, 0, false))) return false;
   for (size_t off = 0; off < len; off += REQUEST_CHUNK) {
     size_t n = min((size_t)REQUEST_CHUNK, len - off);
     if (!sendService(s.svc, frame_body(s.id, body + off, n, off + n == len)) || s.failed) {
-      Serial.printf("[link] upload stopped after %u of %u bytes, %lu ms (RSSI %d dBm, last data from VM %lu ms ago)\n",
+      Serial.printf("[link] upload stopped after %u of %u bytes, %lu ms (RSSI %d dBm, last data from VM %lu ms ago; %s)\n",
                     (unsigned)off, (unsigned)len, (unsigned long)(millis() - t0), WiFi.RSSI(),
-                    (unsigned long)(millis() - last_rx_));
+                    (unsigned long)(millis() - last_rx_), heap_report().c_str());
       return false;
     }
     pump();  // keep the socket serviced: read what the VM sends while the body goes up
     vTaskDelay(pdMS_TO_TICKS(1));
   }
-  Serial.printf("[link] uploaded %u bytes in %lu ms\n", (unsigned)len, (unsigned long)(millis() - t0));
+  Serial.printf("[link] uploaded %u bytes in %lu ms (%s)\n", (unsigned)len, (unsigned long)(millis() - t0),
+                heap_report().c_str());
   return true;
 }
 

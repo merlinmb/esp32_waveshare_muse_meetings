@@ -3,6 +3,7 @@
 #include <esp_system.h>
 #include <esp_sntp.h>
 #include <esp_heap_caps.h>
+#include <esp_heap_caps_init.h>
 #include <mbedtls/platform.h>
 #include "board_config.h"
 #include "settings.h"
@@ -47,8 +48,33 @@ static void *tls_calloc(size_t n, size_t size) {
   return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
 
+// Internal RAM held back from plain malloc() (as the Muse SDK does, CONFIG_HOMEHUB_DMA_RESERVE_KB): its
+// caps leave out MALLOC_CAP_DEFAULT, so only DMA / internal-only requests reach it. Hardware AES needs a
+// DMA-capable internal bounce buffer for every TLS record and Noise frame, because their buffers are in
+// PSRAM; without a reserve, small mallocs fill internal RAM and uploads die with
+// "esp-aes: Failed to allocate memory". Must run before Wi-Fi and the UI start allocating.
+#define DMA_RESERVE_KB 32
+static void reserve_dma_pool() {
+  static const uint32_t caps[] = {0, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL, MALLOC_CAP_8BIT | MALLOC_CAP_32BIT};
+  const uint32_t src = MALLOC_CAP_DEFAULT | MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL;
+  const size_t min_piece = 1024;  // smaller pieces may not make a working heap
+  size_t left = DMA_RESERVE_KB * 1024;
+  while (left >= min_piece) {
+    size_t n = min(heap_caps_get_largest_free_block(src), left);
+    void *p = n >= min_piece ? heap_caps_malloc(n, src) : nullptr;
+    if (p && heap_caps_add_region_with_caps(caps, (intptr_t)p, (intptr_t)p + n - 1) != ESP_OK) {
+      heap_caps_free(p);
+      p = nullptr;
+    }
+    if (!p) break;
+    left -= n;
+  }
+  if (left >= min_piece) Serial.printf("[boot] DMA reserve: %u bytes not reserved\n", (unsigned)left);
+}
+
 void setup() {
   Serial.begin(115200);
+  reserve_dma_pool();
   pinMode(PIN_BOOT, INPUT_PULLUP);
   delay(200);
   static const char *reasons[] = {"unknown", "power-on", "external pin", "software restart", "crash (panic)",
@@ -56,7 +82,9 @@ void setup() {
                                    "brownout", "SDIO"};
   int rr = static_cast<int>(esp_reset_reason());
   Serial.printf("Reset reason: %d (%s)\n", rr, rr >= 0 && rr <= 10 ? reasons[rr] : "?");
-  Serial.printf("MuseBuddy boot. PSRAM free: %u\n", ESP.getFreePsram());
+  Serial.printf("MuseBuddy boot. PSRAM free: %u, internal free: %u (largest %u), DMA reserve %u KB\n",
+                ESP.getFreePsram(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), DMA_RESERVE_KB);
   mbedtls_platform_set_calloc_free(tls_calloc, heap_caps_free);
 
   Serial.println("[boot] Loading settings");

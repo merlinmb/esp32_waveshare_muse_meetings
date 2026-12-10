@@ -25,7 +25,8 @@ static MusePairingSession s_pair;
 static NimBLEServer *s_server = nullptr;
 static NimBLECharacteristic *s_tx = nullptr;
 static QueueHandle_t s_rxq = nullptr;
-static TaskHandle_t s_task = nullptr;
+static bool s_task_alive = false;                 // the pair task runs only while a setup window is open
+static portMUX_TYPE s_task_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_open = false, s_radio_on = false, s_want_start = false, s_want_stop = false;
 static volatile MusePairPhase s_phase = MusePairPhase::Closed;
 static volatile uint32_t s_window_end = 0, s_start_window_ms = 0, s_disconnect_at = 0;
@@ -480,19 +481,37 @@ static void pair_task(void *) {
       Bytes msg;
       if (s_asm.feed(p.data, p.len, msg)) handle_message(msg, false);
     }
+    // Window closed and BLE down: exit, giving back the 20 KB stack and the RX queue (internal RAM).
+    if (!s_radio_on) {
+      QueueHandle_t q = nullptr;
+      portENTER_CRITICAL(&s_task_mux);
+      bool again = s_want_start;
+      if (!again) { q = s_rxq; s_rxq = nullptr; s_task_alive = false; }
+      portEXIT_CRITICAL(&s_task_mux);
+      if (!again) {
+        vQueueDelete(q);
+        vTaskDelete(nullptr);
+      }
+    }
   }
-}
-
-void muse_pair_begin() {
-  if (s_task) return;
-  s_rxq = xQueueCreate(12, sizeof(RxPacket));
-  xTaskCreatePinnedToCore(pair_task, "muse_pair", 20480, nullptr, 2, &s_task, CORE_NET);
 }
 
 void muse_pair_start(uint32_t window_ms) {
   s_start_window_ms = window_ms;
   s_want_stop = false;
+  portENTER_CRITICAL(&s_task_mux);
   s_want_start = true;
+  bool spawn = !s_task_alive;
+  s_task_alive = true;
+  portEXIT_CRITICAL(&s_task_mux);
+  if (!spawn) return;
+  s_rxq = xQueueCreate(12, sizeof(RxPacket));
+  if (!s_rxq || xTaskCreatePinnedToCore(pair_task, "muse_pair", 20480, nullptr, 2, nullptr, CORE_NET) != pdPASS) {
+    Serial.println("[pair] could not start the pairing task: out of memory");
+    if (s_rxq) { vQueueDelete(s_rxq); s_rxq = nullptr; }
+    s_want_start = false;
+    s_task_alive = false;
+  }
 }
 void muse_pair_stop() { s_want_stop = true; }
 bool muse_pair_open() { return s_open; }

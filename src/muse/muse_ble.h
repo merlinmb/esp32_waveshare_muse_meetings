@@ -6,7 +6,6 @@
 
 enum class MusePairPhase : uint8_t { Closed, Advertising, Connected, Pairing, Done, Failed };
 
-void muse_pair_begin();                         // creates the worker task (no radio yet)
 void muse_pair_start(uint32_t window_ms = 600000);
 void muse_pair_stop();
 bool muse_pair_open();                          // a setup window is open
