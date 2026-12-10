@@ -397,7 +397,11 @@ static int open_subscription(MuseLink &link, Turn &turn, int &status) {
   return slot;
 }
 
-static bool chat_turn(MuseLink &link, const uint8_t *body, size_t len, String &reply, String &err_text) {
+// retry_ok: the message never fully reached Muse (the link dropped mid-upload), so sending it again
+// on a fresh link cannot post it twice.
+static bool chat_turn(MuseLink &link, const uint8_t *body, size_t len, String &reply, String &err_text,
+                      bool &retry_ok) {
+  retry_ok = false;
   Turn turn;
   int status = 0;
   int sub = open_subscription(link, turn, status);
@@ -415,6 +419,7 @@ static bool chat_turn(MuseLink &link, const uint8_t *body, size_t len, String &r
   if (!sent || !resp.ok()) {
     link.closeStream(sub);
     err_text = sent ? "Muse rejected the message (HTTP " + String(resp.status) + ")" : "Muse did not acknowledge the message";
+    retry_ok = !sent && !link.lastBodySent() && !link.connected();
     return false;
   }
   JsonDocument ack(psram_alloc());
@@ -498,40 +503,54 @@ static void deliver(const String &reply) {
   if (s_state == MuseState::Speaking) s_state = MuseState::Idle;  // a new push-to-talk may already own the state
 }
 
-static void process(MuseLink &link, bool ready, Job &j) {
+// Returns true when the turn should be sent again after reconnecting: the job is then kept (its text
+// and the PTT audio stay valid: Talk to Muse is ignored while Muse is Thinking).
+static bool process(MuseLink &link, bool ready, Job &j, bool is_retry = false) {
   bool voice = j.pcm != nullptr;
-  String text = voice ? "" : *j.text;
-  delete j.text;
   if (!ready || !link.connected()) {
+    if (!voice) delete j.text;
     s_state = MuseState::Idle;
     MuseAuth a = s_auth;
     Serial.printf("[muse] chat turn refused: not connected (ready=%d, link=%d, auth=%d)\n", ready, link.connected(), (int)a);
     err(a == MuseAuth::NotPaired ? "Not paired - pair in Settings, then the Muse app" :
         a == MuseAuth::Rejected ? "Muse refused this device - pair it again" : "Not connected to Muse yet");
-    return;
+    return false;
   }
 
   String reply, why;
-  bool ok;
+  bool ok, retry_ok;
   if (voice) {
     size_t len;
     uint8_t *body = build_voice_body(j.pcm, j.n, len);
-    if (!body) { s_state = MuseState::Idle; err("Out of memory"); return; }
-    ok = chat_turn(link, body, len, reply, why);
+    if (!body) { s_state = MuseState::Idle; err("Out of memory"); return false; }
+    ok = chat_turn(link, body, len, reply, why, retry_ok);
     heap_caps_free(body);
   } else {
-    String body = build_text_body(text);
-    ok = chat_turn(link, (const uint8_t *)body.c_str(), body.length(), reply, why);
+    String body = build_text_body(*j.text);
+    ok = chat_turn(link, (const uint8_t *)body.c_str(), body.length(), reply, why, retry_ok);
   }
+  if (!ok && retry_ok && !is_retry) {
+    Serial.printf("[muse] chat turn failed (%s): reconnecting to send it again\n", why.c_str());
+    set_locked(s_reply, "Connection dropped - trying again...");
+    return true;
+  }
+  if (!voice) delete j.text;
   if (!ok) {
     set_locked(s_reply, "Sorry, I could not reach Muse.");
     s_state = MuseState::Idle;
-    Serial.printf("[muse] chat turn failed: %s\n", why.c_str());
+    Serial.printf("[muse] chat turn failed%s: %s\n", is_retry ? " again" : "", why.c_str());
     err(why.c_str());
-    return;
+    return false;
   }
+  if (is_retry) Serial.println("[muse] chat turn sent on the second attempt");
   if (reply.isEmpty()) reply = "I did not get a reply.";
   deliver(reply);
+  return false;
+}
+
+static void drain_jobs(MuseLink &link, bool ready) {
+  Job j;
+  while (xQueueReceive(s_q, &j, 0) == pdTRUE) process(link, ready, j);
 }
 
 // ---- session management ----------------------------------------------------------------------------
@@ -543,11 +562,6 @@ static void process(MuseLink &link, bool ready, Job &j) {
 #define AUTH_RETRY_MIN_MS 60000UL                                // after a refused token: 1 min ...
 #define AUTH_RETRY_MAX_MS (30UL * 60 * 1000)                     // ... doubling up to 30 min
 
-static void drain_jobs(MuseLink &link, bool ready) {
-  Job j;
-  while (xQueueReceive(s_q, &j, 0) == pdTRUE) process(link, ready, j);
-}
-
 static void muse_task(void *) {
   MuseLink link;
   String reg_id;
@@ -558,6 +572,11 @@ static void muse_task(void *) {
   // with status "registered", then every 24 h. Without it Muse drops the session after a few seconds.
   bool hb_registered = false, hb_sent = false;
   uint32_t hb_last = 0;
+  // A turn whose upload the link dropped: sent once more as soon as Muse is registered again.
+  Job retry_job{};
+  bool retry_pending = false;
+  uint32_t retry_since = 0;
+  const uint32_t RETRY_GIVE_UP_MS = 45000;
   MuseVm vm;
   bool close_req = false;  // set from socket callbacks; the socket is only closed outside them
 
@@ -604,6 +623,10 @@ static void muse_task(void *) {
     MusePairing pr;
     bool paired = muse_pairing_load(pr);
     if (s_drop) { s_drop = false; link.close(); registered = false; s_invokes.clear(); paired = muse_pairing_load(pr); }
+    if (retry_pending && (!paired || millis() - retry_since > RETRY_GIVE_UP_MS)) {  // could not reconnect in time
+      retry_pending = false;
+      process(link, false, retry_job, true);  // reports "not connected" and frees the job
+    }
     if (!paired) {
       s_auth = MuseAuth::NotPaired;
       if (link.connected()) link.close();
@@ -641,8 +664,18 @@ static void muse_task(void *) {
       }
       if (registered) {
         if (s_auth != MuseAuth::Ok) { s_auth = MuseAuth::Ok; set_status("Connected to " + (vm.vm_name.length() ? vm.vm_name : vm.connect_id())); backoff = 3000; }
+        if (retry_pending) {
+          retry_pending = false;
+          process(link, true, retry_job, true);
+          continue;
+        }
         Job j;
-        if (xQueueReceive(s_q, &j, pdMS_TO_TICKS(5)) == pdTRUE) process(link, true, j);
+        if (xQueueReceive(s_q, &j, pdMS_TO_TICKS(5)) == pdTRUE && process(link, true, j)) {
+          retry_job = j;
+          retry_pending = true;
+          retry_since = millis();
+          s_wake = true;  // reconnect now, skipping the backoff
+        }
       } else {
         vTaskDelay(pdMS_TO_TICKS(5));
       }

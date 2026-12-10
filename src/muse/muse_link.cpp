@@ -321,7 +321,9 @@ bool MuseLink::request(const char *method, const String &path, const uint8_t *bo
   int slot = allocStream(svc);
   if (slot < 0) return false;
   Stream &s = streams_[slot];
+  body_sent_ = false;
   bool ok = sendRequest(s, method, path, body, len, headers);
+  body_sent_ = ok;
   if (ok) ok = waitUntil([&] { return s.ended || s.failed; }, timeout_ms) && !s.failed;
   if (!ok && s.id && connected() && !s.ended) sendService(s.svc, frame_reset(s.id, 1, "request ended"));
   out.status = s.status;

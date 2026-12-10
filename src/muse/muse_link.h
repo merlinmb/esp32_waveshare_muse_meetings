@@ -50,6 +50,7 @@ class MuseLink {
   void closeStream(int slot);
 
   uint32_t lastRxMs() const { return last_rx_; }
+  bool lastBodySent() const { return body_sent_; }  // the last request() got its whole body out
 
  private:
   struct Stream {
@@ -87,6 +88,7 @@ class MuseLink {
   bool in_hook_ = false;
   Bytes frag_;
   uint32_t last_rx_ = 0;
+  bool body_sent_ = false;
 
   // incoming noise chunk reassembly
   int64_t asm_id_ = 0;
