@@ -75,7 +75,7 @@ static void tick(lv_timer_t *) {
 }
 
 void scr_muse_build(lv_obj_t *page) {
-  const int av_h = 168;
+  const int av_h = 128;
   lv_obj_t *av = muse_avatar_create(page, LCD_W, av_h);
   lv_obj_set_pos(av, 0, UI_CONTENT_Y);
   lv_obj_add_event_cb(av, avatar_event, LV_EVENT_ALL, nullptr);
