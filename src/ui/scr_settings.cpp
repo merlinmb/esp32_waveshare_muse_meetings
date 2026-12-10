@@ -6,11 +6,16 @@
 #include "hw/sd_storage.h"
 #include "net/wifi_manager.h"
 #include "net/muse_tts.h"
+#include "net/muse_unchained.h"
+#include "net/meetings_sync.h"
+#include "muse/muse_ble.h"
+#include "muse/muse_store.h"
 #include "settings.h"
 
-static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_kb_title, *s_ip, *s_wifi_stat, *s_sd_stat, *s_scan_btn_lbl;
+static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_kb_title, *s_ip, *s_wifi_stat, *s_sd_stat, *s_muse_stat, *s_scan_btn_lbl;
 static String s_pick_ssid;
 static bool s_scanning = false;
+static volatile bool s_tts_busy = false;
 static lv_timer_t *s_scan_timer;
 
 static lv_obj_t *section(lv_obj_t *p, const char *t) {
@@ -149,6 +154,11 @@ static void status_refresh(lv_timer_t *t) {
   if (sd_ready()) lv_label_set_text_fmt(s_sd_stat, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
   else lv_label_set_text(s_sd_stat, "No SD card detected");
 
+  {
+    String ms = muse_is_paired() ? "Paired as " + muse_identity().node_id() + "\n" + muse_status_text() : muse_status_text();
+    lv_label_set_text(s_muse_stat, ms.c_str());
+  }
+
   if (wifi_ap_mode() && !wifi_connected())
     lv_label_set_text_fmt(s_ip, "Join the hotspot, then open\nhttp://%s", wifi_ip().c_str());
   else
@@ -171,9 +181,10 @@ void scr_settings_build(lv_obj_t *page) {
   s_wifi_stat = info_card(c);
   lv_obj_t *scan = ui_btn(c, lv_pct(100), UI_BTN_H, COL_MUSE, LV_SYMBOL_REFRESH "  Scan Wi-Fi", COL_BG, &lv_font_montserrat_20);
   s_scan_btn_lbl = lv_obj_get_child(scan, 0);
-  lv_obj_add_event_cb(scan, [](lv_event_t *) {
+  lv_obj_add_event_cb(scan, [](lv_event_t *e) {
     if (s_scanning) return;
     s_scanning = true;
+    ui_btn_busy_until(lv_event_get_target_obj(e), [] { return !s_scanning; });
     wifi_scan_start();
     lv_label_set_text(s_scan_btn_lbl, "Scanning...");
     lv_timer_resume(s_scan_timer);
@@ -187,6 +198,20 @@ void scr_settings_build(lv_obj_t *page) {
   lv_obj_set_flex_flow(s_wifi_list, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(s_wifi_list, 8, 0);
 
+  section(c, "Muse");
+  s_muse_stat = info_card(c);
+  lv_obj_t *pairb = ui_btn(c, lv_pct(100), UI_BTN_H, COL_SPEAK, LV_SYMBOL_BLUETOOTH "  Pair with Muse app", COL_BG, &lv_font_montserrat_20);
+  lv_obj_add_event_cb(pairb, [](lv_event_t *) {
+    if (muse_is_paired()) muse_unpair();  // re-pairing replaces the old pairing
+    muse_pair_start();
+    ui_toast("Pairing open for 10 min - " + muse_pair_ble_name());
+  }, LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *unpair = ui_btn(c, lv_pct(100), UI_BTN_H, COL_CARD2, "Unpair from Muse", COL_TEXT, &lv_font_montserrat_20);
+  lv_obj_add_event_cb(unpair, [](lv_event_t *) {
+    muse_unpair();
+    ui_toast("Unpaired from Muse");
+  }, LV_EVENT_CLICKED, nullptr);
+
   section(c, "Display & Audio");
   slider_row(c, "Brightness", 10, 100, g_cfg.brightness, "%", [](int v) { g_cfg.brightness = v; display_set_brightness(v); });
   slider_row(c, "Speaker volume", 0, 100, g_cfg.speaker_vol, "%", [](int v) { g_cfg.speaker_vol = v; audio_set_volume(v); });
@@ -196,17 +221,75 @@ void scr_settings_build(lv_obj_t *page) {
   section(c, "Storage");
   s_sd_stat = info_card(c);
   lv_obj_t *sd = ui_btn(c, lv_pct(100), UI_BTN_H, COL_CARD2, LV_SYMBOL_SD_CARD "  Check SD card", COL_TEXT, &lv_font_montserrat_20);
-  lv_obj_add_event_cb(sd, [](lv_event_t *) { sd_request_mount(); ui_toast("Checking SD card..."); }, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(sd, [](lv_event_t *e) {
+    sd_request_mount();
+    ui_btn_busy_until(lv_event_get_target_obj(e), [] { return !sd_mount_pending(); });
+    ui_toast("Checking SD card...");
+  }, LV_EVENT_CLICKED, nullptr);
+  // Erases every recording: the first tap arms it, a second tap within 5 s formats.
+  lv_obj_t *fmt = ui_btn(c, lv_pct(100), UI_BTN_H, COL_CARD2, LV_SYMBOL_TRASH "  Format SD card", COL_REC, &lv_font_montserrat_20);
+  lv_obj_add_event_cb(fmt, [](lv_event_t *e) {
+    static uint32_t armed_at = 0;
+    static volatile bool busy = false;
+    lv_obj_t *b = lv_event_get_target_obj(e);
+    lv_obj_t *lbl = lv_obj_get_child(b, 0);
+    if (busy) return;
+    if (!sd_ready()) { ui_toast("No SD card"); return; }
+    if (rec_active() || audio_is_busy()) { ui_toast("Stop recording / playback first"); return; }
+    if (!armed_at || millis() - armed_at > 5000) {
+      armed_at = millis();
+      ui_set_text(lbl, "Tap again: ERASE all recordings");
+      lv_obj_set_style_bg_color(b, COL_REC, 0);
+      lv_obj_set_style_text_color(lbl, COL_BG, 0);
+      lv_timer_t *t = lv_timer_create([](lv_timer_t *t) {
+        lv_obj_t *b = (lv_obj_t *)lv_timer_get_user_data(t);
+        if (!busy) {
+          lv_obj_t *lbl = lv_obj_get_child(b, 0);
+          ui_set_text(lbl, LV_SYMBOL_TRASH "  Format SD card");
+          lv_obj_set_style_bg_color(b, COL_CARD2, 0);
+          lv_obj_set_style_text_color(lbl, COL_REC, 0);
+        }
+        armed_at = 0;
+      }, 5000, b);
+      lv_timer_set_repeat_count(t, 1);
+      return;
+    }
+    armed_at = 0;
+    busy = true;
+    ui_set_text(lbl, LV_SYMBOL_TRASH "  Format SD card");
+    lv_obj_set_style_bg_color(b, COL_CARD2, 0);
+    lv_obj_set_style_text_color(lbl, COL_REC, 0);
+    ui_btn_busy_until(b, [] { return !busy; });
+    ui_toast("Formatting SD card...", 10000);
+    xTaskCreatePinnedToCore([](void *) {
+      String err;
+      bool ok = sd_format(err);
+      ui_toast(ok ? String("SD card formatted") : "Format: " + err, 6000);
+      busy = false;
+      vTaskDelete(nullptr);
+    }, "sd_fmt", 6144, nullptr, 3, nullptr, CORE_NET);
+  }, LV_EVENT_CLICKED, nullptr);
 
   section(c, "Services");
   s_ip = info_card(c);
   lv_obj_t *tts = ui_btn(c, lv_pct(100), UI_BTN_H, COL_SPEAK, LV_SYMBOL_VOLUME_MAX "  Test TTS voice", COL_BG, &lv_font_montserrat_20);
-  lv_obj_add_event_cb(tts, [](lv_event_t *) {
+  lv_obj_add_event_cb(tts, [](lv_event_t *e) {
+    s_tts_busy = true;
+    ui_btn_busy_until(lv_event_get_target_obj(e), [] { return !s_tts_busy; });
     xTaskCreatePinnedToCore([](void *) {
       bool ok = tts_speak("Hello! This is your Muse buddy, speaking through the local text to speech server.");
-      if (!ok) ui_toast("TTS unavailable - check URL");
+      if (!ok) ui_toast("TTS: " + tts_last_error(), 6000);
+      s_tts_busy = false;
       vTaskDelete(nullptr);
     }, "tts_test", 16384, nullptr, 3, nullptr, CORE_NET);
+  }, LV_EVENT_CLICKED, nullptr);
+
+  lv_obj_t *up = ui_btn(c, lv_pct(100), UI_BTN_H, COL_MUSE, LV_SYMBOL_UPLOAD "  Upload recordings", COL_BG, &lv_font_montserrat_20);
+  lv_obj_add_event_cb(up, [](lv_event_t *e) {
+    if (!sd_ready()) { ui_toast("No SD card"); return; }
+    meetings_push_all();
+    ui_btn_busy_until(lv_event_get_target_obj(e), [] { return !meetings_push_active(); });
+    ui_toast("Uploading recordings...");
   }, LV_EVENT_CLICKED, nullptr);
 
   lv_timer_create(status_refresh, 1500, nullptr);

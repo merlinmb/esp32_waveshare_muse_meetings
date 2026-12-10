@@ -11,6 +11,7 @@
 #include "net/wifi_manager.h"
 #include "net/muse_unchained.h"
 #include "net/meetings_sync.h"
+#include "muse/muse_ble.h"
 
 #define NTABS 4
 
@@ -29,6 +30,7 @@ int ui_current_page() {
 void ui_goto(int p) { if (ui_lock()) { lv_tileview_set_tile_by_index(s_tv, p, 0, LV_ANIM_ON); ui_unlock(); } }
 
 void ui_toast(const String &msg, uint32_t ms) {
+  Serial.printf("[ui] toast: %s\n", msg.c_str());
   if (!ui_lock(500)) return;
   lv_label_set_text(s_toast_lbl, msg.c_str());
   lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
@@ -44,7 +46,8 @@ static void status_update(lv_timer_t *) {
   lv_obj_set_style_text_color(s_wifi, r == -127 ? (wifi_ap_mode() ? COL_WARN : COL_REC) : r > -70 ? COL_OK : r > -85 ? COL_WARN : COL_REC, 0);
 
   MuseAuth a = muse_auth();
-  lv_color_t c = a == MuseAuth::Ok ? COL_OK : a == MuseAuth::CookieExpired ? COL_WARN : a == MuseAuth::Offline ? COL_REC : COL_DIM;
+  lv_color_t c = a == MuseAuth::Ok ? COL_OK : a == MuseAuth::Rejected ? COL_WARN : a == MuseAuth::Offline ? COL_REC :
+                 a == MuseAuth::NotPaired ? COL_SPEAK : COL_DIM;
   lv_obj_set_style_bg_color(s_dot, c, 0);
 
   char buf[24];
@@ -170,6 +173,48 @@ static void build_toast() {
   lv_timer_pause(s_toast_timer);
 }
 
+// Shown when the Muse app asks for an on-device confirmation (pairing_policy confirm_press).
+static lv_obj_t *s_pair_modal;
+static void build_pair_prompt() {
+  s_pair_modal = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(s_pair_modal);
+  lv_obj_set_size(s_pair_modal, LCD_W, LCD_H);
+  lv_obj_set_style_bg_color(s_pair_modal, COL_BG, 0);
+  lv_obj_set_style_bg_opa(s_pair_modal, LV_OPA_COVER, 0);
+  lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN);
+
+  lv_obj_t *t = lv_label_create(s_pair_modal);
+  lv_label_set_text(t, "Pair with Muse?");
+  lv_obj_set_style_text_font(t, &lv_font_montserrat_28, 0);
+  lv_obj_set_style_text_color(t, COL_TEXT, 0);
+  lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 90);
+
+  lv_obj_t *d = lv_label_create(s_pair_modal);
+  lv_label_set_text(d, "The Muse app is asking to set up this device. Only confirm if you started it.");
+  lv_obj_set_width(d, LCD_W - 72);
+  lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_align(d, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(d, &lv_font_montserrat_16, 0);
+  lv_obj_set_style_text_color(d, COL_DIM, 0);
+  lv_obj_align(d, LV_ALIGN_TOP_MID, 0, 150);
+
+  lv_obj_t *ok = ui_btn(s_pair_modal, LCD_W - 80, 72, COL_SPEAK, "Pair", COL_BG, &lv_font_montserrat_28);
+  lv_obj_align(ok, LV_ALIGN_TOP_MID, 0, 250);
+  lv_obj_add_event_cb(ok, [](lv_event_t *) { muse_pair_confirm(true); lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); },
+                      LV_EVENT_CLICKED, nullptr);
+  lv_obj_t *no = ui_btn(s_pair_modal, LCD_W - 80, 60, COL_CARD2, "Not now", COL_TEXT, &lv_font_montserrat_20);
+  lv_obj_align(no, LV_ALIGN_TOP_MID, 0, 336);
+  lv_obj_add_event_cb(no, [](lv_event_t *) { muse_pair_confirm(false); lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); },
+                      LV_EVENT_CLICKED, nullptr);
+
+  lv_timer_create([](lv_timer_t *) {
+    bool want = muse_pair_confirm_pending();
+    if (want == !lv_obj_has_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN)) return;
+    if (want) { lv_obj_remove_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); ui_goto(0); }
+    else lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN);
+  }, 250, nullptr);
+}
+
 void ui_begin() {
   lv_obj_t *scr = lv_screen_active();
   ui_style_screen(scr);
@@ -181,6 +226,23 @@ void ui_begin() {
     s_pages[i] = lv_tileview_add_tile(s_tv, i, 0, i == 0 ? LV_DIR_RIGHT : i == NTABS - 1 ? LV_DIR_LEFT : LV_DIR_HOR);
     ui_style_screen(s_pages[i]);
   }
+  lv_obj_add_event_cb(s_tv, [](lv_event_t *) {
+    static const char *names[] = {"Muse", "Recorder", "Notes", "Settings"};
+    int p = ui_current_page();
+    Serial.printf("[ui] screen %d: %s\n", p + 1, p < 4 ? names[p] : "?");
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+  // A deliberate horizontal drag flips the page. LVGL alone only does so past half the screen or on a
+  // strong predicted throw, which slow full-screen redraws (few touch samples per swipe) rarely give.
+  lv_obj_add_event_cb(s_tv, [](lv_event_t *e) {
+    lv_indev_t *in = lv_indev_active();
+    if (!in || lv_indev_get_scroll_dir(in) != LV_DIR_HOR) return;
+    int cur = ui_current_page();
+    int32_t moved = lv_obj_get_scroll_x(s_tv) - lv_obj_get_x(s_pages[cur]);
+    int next = moved > 40 ? cur + 1 : moved < -40 ? cur - 1 : cur;
+    if (next == cur || next < 0 || next >= NTABS) return;  // short drag: let LVGL snap back
+    lv_indev_reset(in, s_tv);                               // cancel LVGL's own throw/snap
+    lv_tileview_set_tile_by_index(s_tv, next, 0, LV_ANIM_ON);
+  }, LV_EVENT_SCROLL_THROW_BEGIN, nullptr);
   // Layer-top order matters: bar + tabs first, then screen modals (cover them), toast last (on top of all).
   build_status_bar();
   build_nav();
@@ -188,6 +250,7 @@ void ui_begin() {
   scr_recorder_build(s_pages[1]);
   scr_notes_build(s_pages[2]);
   scr_settings_build(s_pages[3]);
+  build_pair_prompt();
   build_toast();
 
   muse_set_error_cb([](const char *m) { ui_toast(m, 4000); });

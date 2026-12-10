@@ -2,8 +2,8 @@
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif
-#ifndef SECRET_MUSE_COOKIE
-#define SECRET_MUSE_COOKIE ""
+#ifndef MUSE_GADGET_TOKEN
+#define MUSE_GADGET_TOKEN ""
 #endif
 #ifndef SECRET_TTS_URL
 #define SECRET_TTS_URL ""
@@ -11,51 +11,65 @@
 #ifndef SECRET_MEETINGS_URL
 #define SECRET_MEETINGS_URL "https://meetings.mgbeets.com"
 #endif
+#ifndef SECRET_TTS_KEY
+#define SECRET_TTS_KEY ""
+#endif
 #ifndef SECRET_MEETINGS_KEY
 #define SECRET_MEETINGS_KEY ""
 #endif
 
 Settings g_cfg;
 
+// Preferences logs an error for every missing key, so look first and fall back to the default quietly.
+static String pstr(Preferences &p, const char *key, const String &def) { return p.isKey(key) ? p.getString(key, def) : def; }
+// For values secrets.h supplies: settings_save() stores every key, so an empty value saved before the
+// secret was set must not hide it.
+static String pstr_set(Preferences &p, const char *key, const String &def) {
+  String v = pstr(p, key, def);
+  return v.length() ? v : def;
+}
+
 void settings_load() {
   Preferences p;
-  p.begin("muse_auth", true);
-  g_cfg.muse_cookie = p.getString("session_cookie", SECRET_MUSE_COOKIE);
+  p.begin("muse_auth", false);  // read-write so a missing namespace is created quietly
+  g_cfg.muse_sdk_token = pstr(p, "sdk_token", MUSE_GADGET_TOKEN);  // NVS (web portal) wins over secrets.h
   p.end();
-  p.begin("cfg", true);
-  g_cfg.tts_url = p.getString("tts_url", SECRET_TTS_URL);
-  g_cfg.tts_model = p.getString("tts_model", "kokoro");
-  g_cfg.tts_voice = p.getString("tts_voice", "af_heart");
+  p.begin("cfg", false);
+  g_cfg.tts_url = pstr_set(p, "tts_url", SECRET_TTS_URL);
+  g_cfg.tts_key = pstr_set(p, "tts_key", SECRET_TTS_KEY);
+  g_cfg.tts_model = pstr(p, "tts_model", "kokoro");
+  g_cfg.tts_voice = pstr(p, "tts_voice", "af_heart");
   g_cfg.tts_enabled = p.getBool("tts_enabled", true);
-  g_cfg.meetings_url = p.getString("meetings_url", SECRET_MEETINGS_URL);
-  g_cfg.meetings_key = p.getString("meetings_key", SECRET_MEETINGS_KEY);
-  g_cfg.mcp_url = p.getString("mcp_url", g_cfg.meetings_url + "/mcp");
+  g_cfg.meetings_url = pstr_set(p, "meetings_url", SECRET_MEETINGS_URL);
+  g_cfg.meetings_key = pstr_set(p, "meetings_key", SECRET_MEETINGS_KEY);
   g_cfg.brightness = p.getUChar("brightness", 80);
   g_cfg.mic_gain = p.getUChar("mic_gain", 6);
   g_cfg.speaker_vol = p.getUChar("speaker_vol", 70);
   g_cfg.nap_timeout = p.getUShort("nap_timeout", 60);
   g_cfg.auto_sync = p.getBool("auto_sync", true);
+  g_cfg.touch_sound = p.getBool("touch_sound", true);
   p.end();
 }
 
 void settings_save() {
   Preferences p;
   p.begin("muse_auth", false);
-  p.putString("session_cookie", g_cfg.muse_cookie);
+  if (g_cfg.muse_sdk_token != MUSE_GADGET_TOKEN) p.putString("sdk_token", g_cfg.muse_sdk_token);
   p.end();
   p.begin("cfg", false);
   p.putString("tts_url", g_cfg.tts_url);
+  p.putString("tts_key", g_cfg.tts_key);
   p.putString("tts_model", g_cfg.tts_model);
   p.putString("tts_voice", g_cfg.tts_voice);
   p.putBool("tts_enabled", g_cfg.tts_enabled);
   p.putString("meetings_url", g_cfg.meetings_url);
   p.putString("meetings_key", g_cfg.meetings_key);
-  p.putString("mcp_url", g_cfg.mcp_url);
   p.putUChar("brightness", g_cfg.brightness);
   p.putUChar("mic_gain", g_cfg.mic_gain);
   p.putUChar("speaker_vol", g_cfg.speaker_vol);
   p.putUShort("nap_timeout", g_cfg.nap_timeout);
   p.putBool("auto_sync", g_cfg.auto_sync);
+  p.putBool("touch_sound", g_cfg.touch_sound);
   p.end();
 }
 
@@ -91,9 +105,9 @@ void wifi_ap_creds(String &ssid, String &pass) {
 
 bool wifi_creds_get(int idx, String &ssid, String &pass) {
   Preferences p;
-  p.begin("wifi", true);
-  ssid = p.getString(("s" + String(idx)).c_str(), "");
-  pass = p.getString(("p" + String(idx)).c_str(), "");
+  p.begin("wifi", false);
+  ssid = pstr(p, ("s" + String(idx)).c_str(), "");
+  pass = pstr(p, ("p" + String(idx)).c_str(), "");
   p.end();
   return !ssid.isEmpty();
 }
@@ -103,7 +117,7 @@ bool wifi_creds_add(const String &ssid, const String &pass) {
   p.begin("wifi", false);
   int slot = -1;
   for (int i = 0; i < MAX_WIFI; i++) {
-    String s = p.getString(("s" + String(i)).c_str(), "");
+    String s = pstr(p, ("s" + String(i)).c_str(), "");
     if (s == ssid) { slot = i; break; }
     if (s.isEmpty() && slot < 0) slot = i;
   }

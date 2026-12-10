@@ -12,9 +12,16 @@ static volatile bool s_ap = false;
 static volatile bool s_wake_pending = false;
 static String s_pref_ssid, s_pref_pass, s_ap_ssid;
 
-static void on_event(arduino_event_id_t id, arduino_event_info_t) {
+static volatile bool s_hold = false;       // a setup (BLE pairing) owns the radio: no background connects/scans
+static volatile bool s_busy = false;       // the manager task is inside a connect pass
+static volatile uint8_t s_last_reason = 0;  // last STA disconnect reason reported by the driver
+
+static void on_event(arduino_event_id_t id, arduino_event_info_t info) {
   if (id == ARDUINO_EVENT_WIFI_STA_GOT_IP) xEventGroupSetBits(s_ev, EV_CONNECTED);
-  else if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) xEventGroupClearBits(s_ev, EV_CONNECTED);
+  else if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    s_last_reason = info.wifi_sta_disconnected.reason;
+    xEventGroupClearBits(s_ev, EV_CONNECTED);
+  }
 }
 
 bool wifi_connected() { return WiFi.status() == WL_CONNECTED; }
@@ -39,37 +46,53 @@ void wifi_join(const String &ssid, const String &pass) {
   xEventGroupSetBits(s_ev, EV_RECONNECT);
 }
 
+static const char *status_name(wl_status_t s) {
+  switch (s) {
+    case WL_NO_SSID_AVAIL: return "network not found (out of range, or 5 GHz only)";
+    case WL_CONNECT_FAILED: return "connection refused (wrong password?)";
+    case WL_CONNECTION_LOST: return "connection lost";
+    case WL_DISCONNECTED: return "no answer / still disconnected";
+    case WL_IDLE_STATUS: return "idle";
+    default: return "unknown";
+  }
+}
+
 static bool try_connect(const String &ssid, const String &pass, uint32_t timeout_ms) {
+  if (s_hold) return false;
   Serial.printf("WiFi: connecting to '%s'\n", ssid.c_str());
   WiFi.begin(ssid.c_str(), pass.c_str());
   uint32_t t0 = millis();
+  wl_status_t st = WL_IDLE_STATUS;
   while (millis() - t0 < timeout_ms) {
-    wl_status_t st = WiFi.status();
+    if (s_hold) return false;  // a setup needs the radio
+    st = WiFi.status();
     if (st == WL_CONNECTED) return true;
     if (st == WL_CONNECT_FAILED) break;  // wrong password: no point waiting for the timeout
     vTaskDelay(pdMS_TO_TICKS(100));
   }
+  Serial.printf("WiFi: '%s' failed: %s\n", ssid.c_str(), status_name(st));
   return false;
 }
 
 // Order: network just picked on-screen, saved networks, then the secrets.h network as last resort.
+// A network is skipped only if the same SSID *and* password were already tried: a saved entry with a
+// mistyped password must not hide the correct one from secrets.h.
 static bool connect_any() {
-  if (s_pref_ssid.length() && try_connect(s_pref_ssid, s_pref_pass, 10000)) { s_pref_ssid = ""; return true; }
-  String tried[MAX_WIFI + 1];
-  int n = 0;
+  std::vector<String> tried;
+  auto attempt = [&](const String &s, const String &p, uint32_t timeout_ms) {
+    String key = s + "\n" + p;
+    for (auto &t : tried) if (t == key) return false;
+    tried.push_back(key);
+    return try_connect(s, p, timeout_ms);
+  };
+  if (s_pref_ssid.length() && attempt(s_pref_ssid, s_pref_pass, 10000)) { s_pref_ssid = ""; return true; }
   for (int i = 0; i < MAX_WIFI; i++) {
     String s, p;
     if (!wifi_creds_get(i, s, p)) continue;
-    tried[n++] = s;
-    if (try_connect(s, p, 10000)) return true;
+    if (attempt(s, p, 10000)) return true;
   }
   String s, p;
-  if (wifi_secret_creds(s, p)) {
-    bool dup = false;
-    for (int i = 0; i < n; i++) dup |= tried[i] == s;
-    if (!dup && try_connect(s, p, 12000)) return true;
-  }
-  return false;
+  return wifi_secret_creds(s, p) && attempt(s, p, 12000);
 }
 
 static void start_ap() {
@@ -99,8 +122,14 @@ static void wifi_task(void *) {
   for (;;) {
     EventBits_t ev = xEventGroupWaitBits(s_ev, EV_RECONNECT, pdTRUE, pdFALSE, pdMS_TO_TICKS(backoff));
     bool forced = ev & EV_RECONNECT;
+    if (s_hold) { backoff = 500; continue; }
+    struct Busy { Busy() { s_busy = true; } ~Busy() { s_busy = false; } } busy;
     if (wifi_connected() && !forced) {
       if (s_ap) stop_ap();  // joined a real network in the background; the setup AP is no longer needed
+      // Modem sleep stalls sustained uploads (ACKs arrive while the radio sleeps; seen with mesh APs),
+      // so keep the radio awake while online. Never while BLE runs: pairing holds the manager (s_hold)
+      // and switches power save back on first, as Wi-Fi + Bluetooth coexistence requires.
+      if (WiFi.getSleep()) { WiFi.setSleep(false); Serial.println("WiFi: power save off"); }
       backoff = 2000;
       continue;
     }
@@ -133,6 +162,105 @@ static void wifi_task(void *) {
 }
 
 void wifi_scan_start() { WiFi.scanNetworks(true); }
+
+// ---- setup support (BLE pairing): exclusive radio use, blocking scan and join ----------------------
+
+void wifi_setup_hold(bool hold) {
+  s_hold = hold;
+  // Let the manager reconnect only if we ended up offline: a forced pass drops a working link (the
+  // network the pairing just joined) and breaks whatever is using it, such as the first Muse lookup.
+  if (!hold && s_ev && !wifi_connected()) xEventGroupSetBits(s_ev, EV_RECONNECT);
+}
+
+static void wait_manager_idle() {
+  for (int i = 0; i < 100 && s_busy; i++) vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+// WiFi.disconnect() only asks the driver to leave; begin() issued before that completes can be refused
+// (esp_wifi_connect fails while the old link is closing) and status() can still report the old link.
+static void station_disconnect_and_wait() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  uint32_t t0 = millis();
+  while (WiFi.status() == WL_CONNECTED && millis() - t0 < 3000) vTaskDelay(pdMS_TO_TICKS(50));
+  vTaskDelay(pdMS_TO_TICKS(200));  // let the driver settle into idle before the next connect
+}
+
+void wifi_setup_disconnect() {
+  wifi_setup_hold(true);
+  wait_manager_idle();
+  WiFi.setSleep(true);  // BLE is about to start: coexistence needs Wi-Fi modem sleep
+  bool was = wifi_connected();
+  station_disconnect_and_wait();
+  if (was) Serial.println("WiFi: left the network for pairing");
+}
+
+int wifi_scan_sync(std::vector<ScanItem> &out) {
+  wifi_setup_hold(true);
+  wait_manager_idle();
+  out.clear();
+  // A scan fails while a connect attempt is in flight: stop one that was left half-way.
+  if (!wifi_connected()) { WiFi.setAutoReconnect(false); WiFi.disconnect(); vTaskDelay(pdMS_TO_TICKS(150)); }
+  int n = -1;
+  for (int attempt = 0; attempt < 3 && n <= 0; attempt++) {
+    n = WiFi.scanNetworks(false, true);
+    if (n <= 0) { WiFi.scanDelete(); vTaskDelay(pdMS_TO_TICKS(400)); }
+  }
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (s.isEmpty()) continue;
+    bool dup = false;
+    for (auto &o : out) if (o.ssid == s) { dup = true; if (WiFi.RSSI(i) > o.rssi) o.rssi = WiFi.RSSI(i); }
+    if (!dup) out.push_back({s, WiFi.RSSI(i), WiFi.encryptionType(i) != WIFI_AUTH_OPEN});
+  }
+  WiFi.scanDelete();
+  std::sort(out.begin(), out.end(), [](const ScanItem &a, const ScanItem &b) { return a.rssi > b.rssi; });
+  Serial.printf("WiFi: scan found %d networks\n", (int)out.size());
+  return (int)out.size();
+}
+
+// Why the last join failed, as the Muse apps word it (protocols/README.md, wifi_failed reasons).
+static const char *join_failure_reason(wl_status_t st) {
+  switch (s_last_reason) {
+    case WIFI_REASON_NO_AP_FOUND: return "not_found";
+    case WIFI_REASON_AUTH_FAIL:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_MIC_FAILURE:
+    case WIFI_REASON_AUTH_EXPIRE: return "wrong_password";
+  }
+  if (st == WL_NO_SSID_AVAIL) return "not_found";
+  if (st == WL_CONNECT_FAILED) return "wrong_password";
+  return "timeout";
+}
+
+bool wifi_join_sync(const String &ssid, const String &pass, uint32_t timeout_ms, String &reason) {
+  wifi_setup_hold(true);
+  wait_manager_idle();
+  Serial.printf("WiFi: setup joining '%s'\n", ssid.c_str());
+  station_disconnect_and_wait();
+  s_last_reason = 0;  // after the disconnect, so its own "left" event isn't taken for the join's failure
+  if (WiFi.begin(ssid.c_str(), pass.c_str()) == WL_CONNECT_FAILED) Serial.println("WiFi: setup join refused by the driver");
+  uint32_t t0 = millis();
+  wl_status_t st = WL_IDLE_STATUS;
+  while (millis() - t0 < timeout_ms) {
+    st = WiFi.status();
+    if (st == WL_CONNECTED) break;
+    if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) { vTaskDelay(pdMS_TO_TICKS(1500)); st = WiFi.status(); if (st != WL_CONNECTED) break; }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (st != WL_CONNECTED) {
+    reason = join_failure_reason(st);
+    Serial.printf("WiFi: setup join of '%s' failed (%s, driver reason %u)\n", ssid.c_str(), reason.c_str(), s_last_reason);
+    WiFi.disconnect();
+    return false;
+  }
+  wifi_creds_add(ssid, pass);
+  s_pref_ssid = "";
+  WiFi.setAutoReconnect(true);
+  Serial.printf("WiFi: setup joined '%s' (%s)\n", ssid.c_str(), WiFi.localIP().toString().c_str());
+  return true;
+}
 
 bool wifi_scan_done(std::vector<ScanItem> &out) {
   int n = WiFi.scanComplete();

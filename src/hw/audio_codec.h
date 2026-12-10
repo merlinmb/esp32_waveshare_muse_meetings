@@ -24,8 +24,10 @@ int16_t *ptt_stop(size_t &samples);       // returns PSRAM buffer (owned by audi
 void audio_play_pcm(const int16_t *pcm, size_t n, int channels, int src_rate);  // blocking, streamable
 void audio_play_wav_file(const String &path);                                   // async
 void audio_stop_playback();
+void audio_playback_reset();                // clear a stop request before new playback (TTS)
 bool audio_is_playing();
 bool audio_is_busy();
+void audio_click();                       // short UI tick, non-blocking; skipped while recording/playing
 
 // Levels for UI (0..1) and 16-band spectrum
 float audio_mic_level();

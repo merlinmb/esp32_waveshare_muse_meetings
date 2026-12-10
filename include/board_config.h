@@ -28,7 +28,6 @@
 #define EXIO_LCD_RST 0
 #define EXIO_TOUCH_RST 1
 #define EXIO_LCD_PWR 2
-#define EXIO_PA_EN   3
 #define EXIO_SD_CS   7
 
 // ---- Audio ----
@@ -37,6 +36,7 @@
 #define I2S_WS   45
 #define I2S_DOUT 8
 #define I2S_DIN  10
+#define PIN_PA_EN 46     // speaker amplifier enable (Waveshare BSP: BSP_POWER_AMP_IO), not on the expander
 #define REC_SAMPLE_RATE 16000
 #define TTS_SAMPLE_RATE 24000   // Kokoro output rate
 

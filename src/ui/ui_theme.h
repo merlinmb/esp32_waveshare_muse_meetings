@@ -64,6 +64,27 @@ static inline lv_obj_t *ui_btn(lv_obj_t *parent, int w, int h, lv_color_t bg, co
   return b;
 }
 
+// Busy button: greyed out and ignoring taps (LVGL drops input on disabled objects).
+static inline void ui_btn_busy(lv_obj_t *b, bool busy) {
+  lv_obj_set_style_opa(b, LV_OPA_40, LV_STATE_DISABLED);
+  if (busy) lv_obj_add_state(b, LV_STATE_DISABLED);
+  else lv_obj_remove_state(b, LV_STATE_DISABLED);
+}
+
+// Disable b now and re-enable it once done() returns true (polled on the UI thread,
+// so done() may just read a flag set by a background task). b must outlive the wait.
+static inline void ui_btn_busy_until(lv_obj_t *b, bool (*done)()) {
+  struct Ctx { lv_obj_t *b; bool (*done)(); };
+  ui_btn_busy(b, true);
+  lv_timer_create([](lv_timer_t *t) {
+    Ctx *c = (Ctx *)lv_timer_get_user_data(t);
+    if (!c->done()) return;
+    ui_btn_busy(c->b, false);
+    delete c;
+    lv_timer_delete(t);
+  }, 100, new Ctx{b, done});
+}
+
 // Plain non-interactive shape, used to draw icons that the symbol font lacks.
 static inline lv_obj_t *ui_shape(lv_obj_t *parent, int w, int h, int radius, lv_color_t c) {
   lv_obj_t *s = lv_obj_create(parent);

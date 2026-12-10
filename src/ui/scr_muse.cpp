@@ -41,14 +41,22 @@ static void avatar_event(lv_event_t *e) {
 
 static void tick(lv_timer_t *) {
   static MuseState last_st = (MuseState)255;
+  static int last_on = -1;
   MuseState st = muse_state();
-  if (st != last_st) {
+  bool on = muse_auth() == MuseAuth::Ok;
+  if (st != last_st || (int)on != last_on) {
     last_st = st;
+    last_on = on;
     ui_set_text(s_state_lbl, state_name(st));
     lv_obj_set_style_text_color(s_state_lbl,
       st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE : COL_DIM, 0);
-    lv_obj_set_style_bg_color(s_ptt, st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
-    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : "Hold to talk");
+    // Not connected: grey the button out and stop it taking presses (unless a capture is already running)
+    bool enabled = on || st == MuseState::Listening;
+    if (enabled) lv_obj_remove_state(s_ptt, LV_STATE_DISABLED);
+    else lv_obj_add_state(s_ptt, LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(s_ptt, !enabled ? COL_CARD2 : st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
+    lv_obj_set_style_text_color(s_ptt_lbl, enabled ? COL_BG : COL_DIM, 0);
+    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : "Talk to Muse");
   }
 
   static String last;
@@ -92,7 +100,7 @@ void scr_muse_build(lv_obj_t *page) {
   lv_obj_set_style_text_font(s_reply, &lv_font_montserrat_16, 0);
   lv_label_set_text(s_reply, "Hold the button and speak to Muse.");
 
-  s_ptt = ui_btn(page, UI_CONTENT_W, ptt_h, COL_MUSE, "Hold to talk", COL_BG, &lv_font_montserrat_20);
+  s_ptt = ui_btn(page, UI_CONTENT_W, ptt_h, COL_MUSE, "Talk to Muse", COL_BG, &lv_font_montserrat_20);
   s_ptt_lbl = lv_obj_get_child(s_ptt, 0);
   lv_obj_set_pos(s_ptt, UI_PAD, UI_CONTENT_BOTTOM - ptt_h);
   lv_obj_add_event_cb(s_ptt, ptt_event, LV_EVENT_ALL, nullptr);

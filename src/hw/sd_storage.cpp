@@ -2,12 +2,14 @@
 #include <SD_MMC.h>
 #include <ArduinoJson.h>
 #include <functional>
+#include "ff.h"
 #include "board_config.h"
 #include "display_touch.h"
 
 static bool s_ok = false;
 static bool s_disabled = false;   // set on explicit unmount (shutdown) so the watcher stays quiet
 static TaskHandle_t s_watch = nullptr;
+static volatile bool s_mount_pending = false;  // sd_request_mount() asked, watcher hasn't tried yet
 static SemaphoreHandle_t s_mx;
 #define QUEUE_PATH "/sync_queue.json"
 
@@ -41,6 +43,7 @@ static bool sd_mount_once() {
 static void sd_watch_task(void *) {
   for (;;) {
     if (!s_ok && !s_disabled && !sd_mount_once()) Serial.println("SD: no card / mount failed");
+    s_mount_pending = false;
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(s_ok ? 10000 : 5000));
   }
 }
@@ -52,15 +55,47 @@ bool sd_begin() {
   xTaskCreatePinnedToCore(sd_watch_task, "sd_watch", 4096, nullptr, 1, &s_watch, CORE_NET);
   return s_ok;
 }
-void sd_request_mount() { s_disabled = false; if (s_watch) xTaskNotifyGive(s_watch); }
+void sd_request_mount() { s_disabled = false; if (s_watch) { s_mount_pending = true; xTaskNotifyGive(s_watch); } }
+bool sd_mount_pending() { return s_mount_pending; }
 void sd_unmount() { Lock l; s_disabled = true; if (s_ok) SD_MMC.end(); s_ok = false; }
 bool sd_ready() { return s_ok; }
+
+bool sd_format(String &err) {
+  Lock l;
+  if (!s_ok) { err = "no SD card"; return false; }
+  // The SD card is the only FAT volume on this device, so FatFs drive 0. Confirm by its size before
+  // erasing anything: a mismatch means drive 0 is something else.
+  FATFS *fs = nullptr;
+  DWORD free_cl = 0;
+  if (f_getfree("0:", &free_cl, &fs) != FR_OK || !fs ||
+      (uint64_t)(fs->n_fatent - 2) * fs->csize * fs->ssize != SD_MMC.totalBytes()) {
+    err = "could not identify the SD card volume";
+    return false;
+  }
+  const UINT work_len = 32 * 1024;
+  void *work = heap_caps_malloc(work_len, MALLOC_CAP_SPIRAM);
+  if (!work) { err = "out of memory"; return false; }
+  Serial.printf("SD: formatting %llu MB...\n", SD_MMC.cardSize() / (1024 * 1024));
+  uint32_t t0 = millis();
+  FRESULT r = f_mkfs("0:", FM_ANY, 0, work, work_len);
+  heap_caps_free(work);
+  // Remount either way: the old volume state is no longer valid after f_mkfs.
+  SD_MMC.end();
+  s_ok = false;
+  bool mounted = sd_mount_once();  // recreates /recordings and /transcripts
+  Serial.printf("SD: format %s (FatFs %d) in %lu ms, %s\n", r == FR_OK ? "done" : "FAILED", (int)r,
+                (unsigned long)(millis() - t0), mounted ? "remounted" : "remount failed");
+  if (r != FR_OK) { err = "format failed (FatFs error " + String((int)r) + ")"; return false; }
+  if (!mounted) { err = "formatted, but the card did not mount again"; return false; }
+  return true;
+}
 uint64_t sd_free_bytes() { return s_ok ? SD_MMC.totalBytes() - SD_MMC.usedBytes() : 0; }
 String sd_wav_path(const String &b) { return "/recordings/" + b + ".wav"; }
 String sd_json_path(const String &b) { return "/recordings/" + b + ".json"; }
 
 bool sd_sidecar_load(const String &base, JsonDocument &doc) {
   Lock l;
+  if (!SD_MMC.exists(sd_json_path(base))) return false;  // a new recording: no sidecar yet
   File f = SD_MMC.open(sd_json_path(base), FILE_READ);
   if (!f) return false;
   DeserializationError e = deserializeJson(doc, f);

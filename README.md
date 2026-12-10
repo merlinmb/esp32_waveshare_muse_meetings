@@ -2,11 +2,11 @@
 
 Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (368×448 AMOLED, ES8311 codec, microSD) combining:
 
-1. **AI meeting recorder** – 16 kHz mono WAV + JSON sidecar on SD, auto-upload to `meetings.mgbeets.com` (REST + MCP JSON-RPC).
-2. **Phone-free Meta Muse agent ("Unchained")** – talks to muse.ai with a browser session cookie, speech-friendly prompt wrapper, local OpenAI-compatible TTS (Kokoro-82M) decoded with Helix MP3.
+1. **AI meeting recorder** – 16 kHz mono WAV + JSON sidecar on SD, resumable auto-upload to the meeting-buddy server (`meetings.mgbeets.com`).
+2. **Phone-free Meta Muse agent ("Unchained")** – pairs with the Muse app as a community gadget and talks to Muse through the [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk) protocol (SDK token, BLE pairing, Noise-encrypted tunnel), speech-friendly prompt wrapper, local OpenAI-compatible TTS (Kokoro-82M) decoded with Helix MP3.
 3. **LVGL 9 touch UI** – 4 screens (Muse, Record, Library, Settings) reachable from a large bottom tab bar or by swiping, [RoboEyes](https://github.com/FluxGarage/RoboEyes) animated face, 16-bar recording level meter, on-device Wi-Fi keyboard.
 
-> **Status:** this code was generated from a spec and has **not yet been compiled or run on hardware** (the authoring environment could not reach the PlatformIO registry). Expect to fix a few compile errors / register tweaks on first build. The muse.ai wire endpoints (`MUSE_VOICE_PATH`, `MUSE_TEXT_PATH` in `src/net/muse_unchained.h`) are placeholders – check them against the upstream [muse-esp32-unchained](https://github.com/dan1t0/muse-esp32-unchained) / Muse gadget SDK and override with `-D` build flags.
+> **Status:** pairing, registration and voice turns with a live Muse work. Watch the serial log on first use (see *Serial log* below).
 
 ## Hardware notes
 - Two board revisions are auto-detected at boot by I²C probing: **V1** `SH8601` + `FT3168` (0x38), **V2** `CO5300` + `CST820` (0x15, 16-px X offset).
@@ -15,6 +15,10 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (368×448 AMOLED, ES831
 - Core split: **Core 1** = LVGL, touch, IMU/power. **Core 0** = I²S capture, SD writer, Wi-Fi, Muse, TTS, uploads.
 - All big buffers (LVGL draw buffers, 512 KB audio ring, PTT buffer, JSON docs) live in PSRAM.
 - Uses the legacy `driver/i2s.h` API with `platform = espressif32@^6.9.0` (Arduino-ESP32 2.x). I²S runs at a fixed 16 kHz full duplex; TTS audio is resampled to 16 kHz.
+- **Audio:** ES8311 initialised with the register sequence from Waveshare's `15_ES8311` example (same on V1 and V2). The speaker amplifier enable is **GPIO46**, not the TCA9554 expander.
+- **Power:** AXP2101 PMU (battery %, charging, USB/VBUS detection, power key), PCF85063 RTC, QMI8658 IMU.
+- **TLS memory:** mbedTLS allocations are redirected to PSRAM (`mbedtls_platform_set_calloc_free` in `main.cpp`), so several TLS sessions (Muse link, TTS, uploads) fit alongside BLE.
+- **WebSockets library patch:** `scripts/patch_websockets.py` (a pre-build script) makes the library's 15 KB inbound frame limit overridable; `platformio.ini` raises it to 70 KB (`-DWEBSOCKETS_MAX_DATA_SIZE`) because Muse sends larger frames.
 
 ## Build & flash (PlatformIO / VS Code)
 ```sh
@@ -25,31 +29,101 @@ pio device monitor
 Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB each, littlefs ~6.9 MB.
 
 ## First-time setup
+`include/secrets.h` holds first-boot defaults. Values saved later in the web portal or on the device (NVS) take precedence, except that an empty saved value falls back to `secrets.h` for the TTS and meetings URL/keys.
+
+| Define | Used for |
+|---|---|
+| `SECRET_WIFI_SSID` / `SECRET_WIFI_PASS` | fallback Wi-Fi network |
+| `SECRET_AP_SSID` / `SECRET_AP_PASS` | setup access point (optional) |
+| `MUSE_GADGET_TOKEN` | Muse SDK token (`mgst_...`) |
+| `SECRET_TTS_URL` / `SECRET_TTS_KEY` | Kokoro / OpenAI-compatible TTS server and its Bearer key |
+| `SECRET_MEETINGS_URL` / `SECRET_MEETINGS_KEY` | meeting-buddy server and its `UPLOAD_TOKEN` |
+
 1. If no saved network can be joined, the device falls back to the network in `include/secrets.h` (`SECRET_WIFI_SSID` / `SECRET_WIFI_PASS`) and, if that also fails, starts the setup AP (**`MuseBuddy-Setup`** by default, override with `SECRET_AP_SSID` / `SECRET_AP_PASS`); browse to `http://192.168.4.1`. Otherwise use Settings → *Scan Wi-Fi* on the device, or open `http://<device-ip>`.
-2. The **web portal** (port 80) lets you paste long values: Muse cookie, TTS URL/model/voice, meetings URL / MCP URL / API key, and download `.wav` recordings. Everything is stored in NVS (`Preferences`).
+2. The **web portal** (port 80) lets you paste long values: Muse SDK token, TTS URL/key/model/voice, meetings URL / upload token, and download `.wav` recordings. Key fields left blank keep the current value. Everything is stored in NVS (`Preferences`).
 
-### Getting the muse.ai session cookie
-1. Log in at <https://muse.ai> in a desktop browser.
-2. Open DevTools → Network, reload, click any request to `muse.ai`.
-3. Copy the full **`Cookie:`** request header value.
-4. Paste it into the portal's *Session cookie* field. It is stored under NVS namespace `muse_auth`, key `session_cookie`. On HTTP 401/403 the status dot turns amber and a toast asks you to refresh it.
+### Connecting to Muse (muse-gadget-sdk)
+The device registers as a *community gadget*, exactly like the SDK's own ESP32/Linux gadgets.
+1. Create an SDK token at <https://gadgets.muse.ai/settings/sdk-tokens> and put it in `include/secrets.h` as `#define MUSE_GADGET_TOKEN "mgst_..."` (or paste it into the web portal). Review the [Gadget SDK Terms](https://gadgets.muse.ai/sdk-terms).
+2. In the Muse app turn on **Settings > Devices > Developer mode > Allow community devices**.
+3. On the device open **Settings > Muse > Pair with Muse app** (it also opens by itself on first boot while unpaired). In the app choose **Settings > Devices > Add Device** and pick **`MuseGadget-XXXXXX`** (the name is shown on the device) and tap **Pair** on the device when it asks for confirmation (the SDK's one-press confirmation). Pairing runs over BLE; the app hands the device its device token and tells Muse which SDK token it uses.
+   Starting pairing disconnects the device from Wi-Fi, so it can join the network the app hands over. Afterwards it reconnects as usual.
+4. After pairing the device fetches your Muse VM from `api.muse.ai`, opens a Noise-encrypted WebSocket tunnel to it, registers with the commands below and sends your voice notes/text through `/chat/stream`. The status dot in the top bar is purple (not paired), green (connected), amber (Muse refused the device: pair again) or red (offline).
 
-Treat the device like a logged-in browser: NVS is not encrypted.
+**The phone app is only needed for pairing.** Afterwards the device connects to your Muse VM on its own over Wi-Fi; the app does not need to be running. Conversations still appear in your Muse chat history.
+
+Following the SDK's post-pairing rules:
+- **Device commands:** `device.guide` (a short usage guide Muse can read), `recorder.start`, `recorder.stop`, `recorder.bookmark`, `meetings.list_recent`.
+- **Keep-alive:** a `link.heartbeat` goes out after each successful registration and every 24 h; without it Muse drops the session after a few seconds.
+- **Token refresh:** the device token is refreshed only when Muse rejects it, retrying from 1 min doubling to 30 min, or after 30 days of uptime. A periodic refresh never unpairs the device.
+- **VM choice:** the preferred VM, then the default, then the first one.
+- **Voice turns:** a voice note is sent to `/chat/stream` with the device's `node_id` as a 16 kHz WAV. Muse does not speak gadget replies, so the device speaks them through its own TTS (below).
+
+Muse only records the SDK token at pairing time: after changing it, use **Unpair** and pair again. Tokens are stored in NVS (not encrypted). TLS to `api.muse.ai` and the Noise host is verified against the DigiCert Global Root G2 anchor in `src/muse/muse_ca.h`, so the clock must be set (NTP) before connecting.
 
 ### Local Kokoro-82M TTS
-Run an OpenAI-compatible server (e.g. [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI)) and set `tts_url` to e.g. `http://savage.local:8880/v1/audio/speech`. Defaults: model `kokoro`, voice `af_heart`. Use Settings → *Test TTS Voice*. If the server is unreachable the reply is shown as text only.
+Run an OpenAI-compatible server (e.g. [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI)).
+- **URL:** set `tts_url` to the server, e.g. `https://tts.example.com`. `/v1/audio/speech` is appended if missing, and http or https both work.
+- **Key:** if the server needs one, set `tts_key` (sent as `Authorization: Bearer <key>`).
+- **Defaults:** model `kokoro`, voice `af_heart`.
+- **Playback:** the MP3 reply is streamed into a 256 KB PSRAM buffer. A separate player task decodes and plays it once about 16 KB has arrived, so network pauses don't cause gaps.
+- **Testing:** use Settings → *Test TTS voice*. A failure toast gives the reason (unreachable, TLS error, 401 bad key, nothing decoded). If the server is unreachable, Muse's reply is shown as text only.
 
-### meetings.mgbeets.com
-Set `meetings_url` (`https://meetings.mgbeets.com`), `mcp_url` (default `<url>/mcp`) and `meetings_key`. Finished recordings are POSTed to `/api/upload` (Bearer auth, `X-Device-ID`); the returned `meeting_id`, `transcript`, `action_items` are merged into the `.json` sidecar. MCP tools used: `meetings.list_recent`, `meetings.search_notes`, `meetings.push_bookmark`.
+### Meetings server (meetings.mgbeets.com)
+The device talks to the [AI Meeting Buddy](https://github.com/merlinmb/esp32_ai-meeting-buddy) server (`server/receive_and_transcribe.py`).
+
+**Setup:** set `meetings_url` (`https://meetings.mgbeets.com`; a URL ending in `/upload` also works) and `meetings_key`. The key is the server's `UPLOAD_TOKEN`, sent as `X-Upload-Token`. Without the key, uploads wait.
+
+**Upload protocol:** the same resumable chunked protocol as the reference M5StickS3 device.
+1. `GET /upload/status?name=<file>.wav` returns how many bytes the server already has.
+2. `POST /upload/chunk` sends 256 KB at a time, with the headers `X-File-Name`, `X-Chunk-Offset` and `X-Upload-Final`.
+3. A 409 reply means the device continues from the server's byte count.
+4. `<bytes> COMPLETE <id>` finishes the upload; the meeting id is stored in the `.json` sidecar.
+5. Moments flagged during the recording then go to `POST /api/meetings/<id>/moments`.
+
+**Upload queue:**
+- Recordings are queued in `/sync_queue.json` on the SD card: automatically when one stops (auto-sync on), from the Library, or all at once with Settings → *Upload recordings*.
+- A background task uploads one recording at a time when Wi-Fi, the token and the SD card are ready and nothing is recording.
+- A failed upload is retried after 1 min and resumes where it stopped. Queue entries whose WAV no longer exists are dropped.
+
+**Reading back:** the device calls the REST API that the server's `mcp-server` wraps, directly with the same token (no MCP session needed).
+- `GET /api/notes`: recent meetings, for Muse's `meetings.list_recent`.
+- `GET /api/notes/<id>`: a recording's processed note, for the Library's *AI Summary*.
+- `POST /api/ask`: answers from your notes (available in code, not yet in the UI).
 
 ## Usage
-- **Muse screen:** hold the on-screen button (or `BOOT`) to talk; tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Voice commands such as "start recording", "stop recording", "bookmark this moment", "summarize my last meeting" are handled locally / via MCP.
+- **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse; `BOOT` then shows why. tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
 - **Record:** big red button starts/stops, left button pauses/resumes, right button flags a key moment, plus an auto-sync toggle. The level meter only moves while recording. On this page `BOOT` toggles recording.
-- **Recordings:** tap an item to play, push, read the AI summary, or delete.
-- **Power:** after the nap timeout (not while recording) the panel and PA power down and the ESP32-S3 light-sleeps (wake: touch, `BOOT`, motion polling). On wake Wi-Fi does a clean `esp_wifi_disconnect()` → `esp_wifi_connect()` with exponential backoff. Long-press `PWR` unmounts the SD card and powers off.
+- **Recordings:** tap an item to play, upload, read the AI summary, or delete.
+- **Settings:**
+  - **Wi-Fi:** scan and join networks.
+  - **Muse:** pair or unpair.
+  - **Display & Audio:** brightness, speaker volume, mic gain and the auto-nap timeout.
+  - **Storage:** *Check SD card*; *Format SD card*, which erases everything after a second tap within 5 s, then recreates `/recordings` and `/transcripts`.
+  - **Services:** *Test TTS voice*; *Upload recordings*, which uploads every recording not yet on the server. The button stays disabled until the run finishes, and a toast gives the outcome.
+- **Power:**
+  - **Nap:** after the nap timeout (not while recording or playing), the panel and amplifier switch off and the ESP32-S3 light-sleeps. Touch, `BOOT`, motion or plugging in USB wakes it. A short press of `PWR` naps immediately.
+  - **USB:** while USB power is connected, auto-nap is off, so flashing, serial logs, the Muse link and uploads aren't interrupted.
+  - **Wi-Fi:** power save is off while connected (it stalled large uploads), and on while Bluetooth pairing runs, which needs it. After a nap, Wi-Fi reconnects cleanly with exponential backoff.
+  - **Off:** a long press of `PWR` unmounts the SD card and powers off.
+
+## Serial log
+115200 baud. Useful prefixes:
+
+| Prefix | What it shows |
+|---|---|
+| `[ui]` | touches (what was hit, tap or swipe), screen changes, toasts |
+| `[pair]`, `[muse-api]`, `[link]`, `[muse]` | pairing, VM lookup, Noise link, registration, heartbeat, chat turns, upload size/speed |
+| `[tts]` | MP3 bytes, frames decoded, buffer underruns, timing |
+| `[audio]`, `[rec]` | playback of SD files, saved recordings |
+| `[sync]`, `[meetings]` | upload queue (why it waits), chunk progress, server replies |
+| `[power]` | USB connected or disconnected |
+| `SD:` | mount, format |
+
+The boot line names the reset reason, for example `crash (panic)` or `task watchdog`.
 
 ## Security notes
-TLS connections currently use `setInsecure()` (encrypted, server not verified) – see `src/net/http_util.h`; swap in a CA bundle/pinned certs for production. The setup portal has no authentication; use it on trusted networks only.
+TLS to the Muse API and the Noise host is verified (see above). Other TLS connections (TTS, meetings server) use `setInsecure()` (encrypted, server not verified) – see `src/net/http_util.h`; swap in a CA bundle/pinned certs for production. The setup portal has no authentication; use it on trusted networks only.
 
 ## Layout
-`src/hw` (display/touch, power/IMU/RTC, audio, SD) · `src/net` (Wi-Fi, Muse, TTS, meetings, portal) · `src/ui` (theme, manager, avatar, 4 screens) · `src/settings.*` (NVS).
+`src/hw` (display/touch, power/IMU/RTC, audio, SD) · `src/muse` (BLE pairing, Muse API, Noise link, credential store) · `src/net` (Wi-Fi, Muse session, TTS, meetings sync, portal) · `src/ui` (theme, manager, avatar, 4 screens) · `src/settings.*` (NVS) · `scripts/` (build patches).

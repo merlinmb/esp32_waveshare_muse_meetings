@@ -15,7 +15,9 @@ struct RecInfo {
 
 bool sd_begin();                                // mounts + starts a watcher that retries until a card appears
 void sd_request_mount();                        // ask the watcher to try mounting now (non-blocking)
+bool sd_mount_pending();                        // true until the watcher has handled that request
 void sd_unmount();
+bool sd_format(String &err);                    // erase the card (new FAT volume), remount, recreate the folders
 bool sd_ready();
 uint64_t sd_free_bytes();
 String sd_wav_path(const String &base);

@@ -7,6 +7,8 @@
 #include "settings.h"
 #include "wifi_manager.h"
 #include "hw/sd_storage.h"
+#include "net/muse_unchained.h"
+#include "muse/muse_store.h"
 #include "board_config.h"
 
 static WebServer server(80);
@@ -83,12 +85,17 @@ static void handle_root() {
   String h = FPSTR(PAGE_HEAD);
   h += "<p class=card>IP: " + wifi_ip() + (wifi_ap_mode() ? " (setup AP)" : "") + "</p><form method=post action=/save>";
   h += "<h2>Wi-Fi</h2>" + String(FPSTR(SCAN_JS)) + field("ssid", "SSID", "") + field("pass", "Password", "");
-  h += "<h2>Muse</h2>" + field("cookie", "Session cookie (blank = keep current)", "", true);
-  h += "<h2>Text-to-speech</h2>" + field("tts_url", "TTS URL (/v1/audio/speech)", g_cfg.tts_url) +
+  h += "<h2>Muse</h2><p class=card>" + esc(muse_is_paired() ? "Paired as " + muse_identity().node_id() + ". " + muse_status_text()
+                                         : muse_status_text()) +
+       "</p>" + field("sdk_token", "Muse Gadgets SDK token (mgst_..., blank = keep current; pair again after changing)", "");
+  h += "<h2>Text-to-speech</h2>" + field("tts_url", "TTS server URL (/v1/audio/speech is added if missing)", g_cfg.tts_url) +
+       field("tts_key", "API key, sent as Bearer (blank = keep current)", "") +
        field("tts_model", "Model", g_cfg.tts_model) + field("tts_voice", "Voice", g_cfg.tts_voice) +
        "<label><input type=checkbox style=width:auto name=tts_enabled" + (g_cfg.tts_enabled ? " checked" : "") + "> Enabled</label>";
+  h += "<h2>Device</h2><label><input type=checkbox style=width:auto name=touch_sound" +
+       String(g_cfg.touch_sound ? " checked" : "") + "> Click sound on touch</label>";
   h += "<h2>Meetings</h2>" + field("meetings_url", "Server URL", g_cfg.meetings_url) +
-       field("mcp_url", "MCP URL", g_cfg.mcp_url) + field("meetings_key", "API key (blank = keep current)", "");
+       field("meetings_key", "Upload token (blank = keep current)", "");
   h += "<button>Save</button></form><h2>Recordings</h2><ul>";
   for (auto &r : sd_list_recordings())
     h += "<li><a href=\"/dl?f=" + r.name + "\">" + r.name + ".wav</a> (" + String(r.size / 1024) + " KB)</li>";
@@ -98,14 +105,15 @@ static void handle_root() {
 
 static void handle_save() {
   auto has = [&](const char *n) { return server.hasArg(n) && server.arg(n).length() > 0; };
-  if (has("cookie")) g_cfg.muse_cookie = server.arg("cookie");
+  if (has("sdk_token") && muse_sdk_token_valid(server.arg("sdk_token"))) g_cfg.muse_sdk_token = server.arg("sdk_token");
   if (has("meetings_key")) g_cfg.meetings_key = server.arg("meetings_key");
+  if (has("tts_key")) g_cfg.tts_key = server.arg("tts_key");
   if (server.hasArg("tts_url")) g_cfg.tts_url = server.arg("tts_url");
   if (has("tts_model")) g_cfg.tts_model = server.arg("tts_model");
   if (has("tts_voice")) g_cfg.tts_voice = server.arg("tts_voice");
   g_cfg.tts_enabled = server.hasArg("tts_enabled");
+  g_cfg.touch_sound = server.hasArg("touch_sound");
   if (has("meetings_url")) g_cfg.meetings_url = server.arg("meetings_url");
-  if (has("mcp_url")) g_cfg.mcp_url = server.arg("mcp_url");
   settings_save();
   if (has("ssid")) wifi_join(server.arg("ssid"), server.arg("pass"));
   server.sendHeader("Location", "/");

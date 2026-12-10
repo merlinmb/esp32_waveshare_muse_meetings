@@ -150,9 +150,9 @@ lv_obj_t *muse_avatar_create(lv_obj_t *parent, int w, int h) {
   s_eyes->begin(w, h, 30);
   s_cv->on_frame = overlay;
 
-  s_eye_w = w * 0.27f;
-  s_eye_h = h * 0.50f;
-  int space = w * 0.11f, radius = s_eye_w * 0.3f;
+  s_eye_w = w * 0.20f;
+  s_eye_h = h * 0.38f;
+  int space = w * 0.08f, radius = s_eye_w * 0.3f;
   auto &e = *s_eyes;
   e.setWidth(s_eye_w, s_eye_w);
   e.setHeight(s_eye_h, s_eye_h);

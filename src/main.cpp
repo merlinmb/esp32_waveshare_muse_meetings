@@ -2,6 +2,8 @@
 #include <WiFi.h>
 #include <esp_system.h>
 #include <esp_sntp.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 #include "board_config.h"
 #include "settings.h"
 #include "hw/display_touch.h"
@@ -37,12 +39,25 @@ static void time_task(void *) {
   }
 }
 
+// The prebuilt mbedTLS allocates every TLS buffer (~40 KB per connection) from internal RAM, which
+// runs out while Wi-Fi and BLE are both up (BLE pairing -> token check). Put it in PSRAM instead,
+// falling back to internal RAM if PSRAM is ever exhausted.
+static void *tls_calloc(size_t n, size_t size) {
+  void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM);
+  return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
   delay(200);
-  Serial.printf("Reset reason: %d\n", static_cast<int>(esp_reset_reason()));
+  static const char *reasons[] = {"unknown", "power-on", "external pin", "software restart", "crash (panic)",
+                                   "interrupt watchdog", "task watchdog", "other watchdog", "deep sleep wake",
+                                   "brownout", "SDIO"};
+  int rr = static_cast<int>(esp_reset_reason());
+  Serial.printf("Reset reason: %d (%s)\n", rr, rr >= 0 && rr <= 10 ? reasons[rr] : "?");
   Serial.printf("MuseBuddy boot. PSRAM free: %u\n", ESP.getFreePsram());
+  mbedtls_platform_set_calloc_free(tls_calloc, heap_caps_free);
 
   Serial.println("[boot] Loading settings");
   settings_load();

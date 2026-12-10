@@ -1,0 +1,17 @@
+#pragma once
+#include <Arduino.h>
+
+// BLE setup ("pairing") peripheral for the Muse app. Off by default: the radio is only started
+// while a setup window is open (auto-opened by the Muse task when the device is unpaired).
+
+enum class MusePairPhase : uint8_t { Closed, Advertising, Connected, Pairing, Done, Failed };
+
+void muse_pair_begin();                         // creates the worker task (no radio yet)
+void muse_pair_start(uint32_t window_ms = 600000);
+void muse_pair_stop();
+bool muse_pair_open();                          // a setup window is open
+bool muse_pair_confirm_pending();               // the app asked for a press: show the Confirm prompt
+void muse_pair_confirm(bool accept);            // the user's answer on the device (true = pair)
+MusePairPhase muse_pair_phase();
+String muse_pair_ble_name();                    // MuseGadget-XXXXXX, what to pick in the Muse app
+uint32_t muse_pair_seconds_left();

@@ -38,34 +38,40 @@ static uint32_t s_rec_start_ms;
 
 static void es_w(uint8_t r, uint8_t v) { i2c_write_reg(ADDR_ES8311, r, v); }
 
+// Register sequence of Waveshare's working ES8311 example for this board (examples/arduino-v2/
+// examples/15_ES8311/es8311.c: es8311_init, 4.096 MHz MCLK / 16 kHz coefficients, microphone_config).
 static void es8311_init() {
-  es_w(0x00, 0x1F); delay(20); es_w(0x00, 0x00); es_w(0x00, 0x80);
-  es_w(0x01, 0x3F);                    // MCLK from pin, clocks on
-  es_w(0x02, 0x00);                    // pre_div=1, pre_multi=1 (MCLK 256*fs)
-  es_w(0x03, 0x10); es_w(0x04, 0x10);  // ADC/DAC OSR
-  es_w(0x05, 0x00);
-  es_w(0x06, 0x03);                    // BCLK div 4
-  es_w(0x07, 0x00); es_w(0x08, 0xFF);  // LRCK divider (256)
-  es_w(0x09, 0x0C); es_w(0x0A, 0x0C);  // 16-bit I2S
-  es_w(0x0B, 0x00); es_w(0x0C, 0x00);
-  es_w(0x0D, 0x01);                    // power up analog
-  es_w(0x0E, 0x02);
-  es_w(0x10, 0x1F); es_w(0x11, 0x7F);
+  es_w(0x00, 0x1F); delay(20); es_w(0x00, 0x00); es_w(0x00, 0x80);  // reset, power on, slave mode
+  es_w(0x01, 0x3F);                    // all clocks on, MCLK from the MCLK pin
+  es_w(0x02, 0x00);                    // pre_div 1, pre_multi x1
+  es_w(0x03, 0x10); es_w(0x04, 0x10);  // ADC / DAC OSR
+  es_w(0x05, 0x00);                    // ADC / DAC clock dividers 1
+  es_w(0x06, 0x03);                    // BCLK = MCLK / 4
+  es_w(0x07, 0x00); es_w(0x08, 0xFF);  // LRCK = MCLK / 256
+  es_w(0x09, 0x0C); es_w(0x0A, 0x0C);  // SDP in / out: I2S, 16-bit
+  es_w(0x0D, 0x01);                    // power up analog circuitry
+  es_w(0x0E, 0x02);                    // analog PGA and ADC modulator on
   es_w(0x12, 0x00);                    // DAC on
-  es_w(0x13, 0x10);                    // HP drive
-  es_w(0x14, 0x10 | g_cfg.mic_gain);   // analog mic + PGA
-  es_w(0x15, 0x40);
-  es_w(0x16, 0x24);                    // ADC gain scale
-  es_w(0x17, 0xBF);                    // ADC volume
-  es_w(0x1C, 0x6A);                    // ADC EQ bypass / DC cancel
+  es_w(0x13, 0x10);                    // output to the headphone / speaker driver
+  es_w(0x1C, 0x6A);                    // ADC EQ bypass, DC offset cancel
   es_w(0x37, 0x08);                    // DAC EQ bypass
-  es_w(0x44, 0x08);
+  es_w(0x17, 0xC8);                    // ADC volume
+  audio_set_mic_gain(g_cfg.mic_gain);  // REG14: analog mic + PGA gain
   audio_set_volume(g_cfg.speaker_vol);
+  uint8_t id[2] = {0, 0};
+  i2c_read_reg(ADDR_ES8311, 0xFD, id, 1);
+  i2c_read_reg(ADDR_ES8311, 0xFE, id + 1, 1);
+  Serial.printf("[audio] ES8311 chip id %02X%02X (expect 8311), volume %u%%\n", id[0], id[1], g_cfg.speaker_vol);
 }
 
 void audio_set_mic_gain(uint8_t g) { es_w(0x14, 0x10 | constrain(g, 0, 10)); }
-void audio_set_volume(uint8_t pct) { s_vol = pct; es_w(0x32, (uint8_t)(0xBF * constrain(pct, 0, 100) / 100)); }
-void audio_pa_enable(bool on) { tca_set(EXIO_PA_EN, on); }
+// REG32 is the DAC volume in 0.5 dB steps (0xBF = 0 dB). Mapped as Espressif's es8311_voice_volume_set:
+// the old linear 0..0xBF put 70% at about -29 dB, near silent on this speaker.
+void audio_set_volume(uint8_t pct) {
+  s_vol = constrain(pct, 0, 100);
+  es_w(0x32, s_vol == 0 ? 0 : (uint8_t)(s_vol * 256 / 100 - 1));
+}
+void audio_pa_enable(bool on) { digitalWrite(PIN_PA_EN, on ? HIGH : LOW); }
 
 static void fft_spectrum(const int16_t *x) {
   static float re[FFT_N], im[FFT_N];
@@ -191,7 +197,10 @@ bool rec_stop() {
     for (size_t i = 0; i < n; i++) { b[i] = s_ring[s_tail]; s_tail = (s_tail + 1) % RING_SIZE; }
     s_wav.write(b, n);
   }
-  uint32_t data = s_wav.size() - 44;
+  // position(), not size(): size() of a file still open for writing can be stale (0), which wrapped to
+  // a 4 GB data length in the header.
+  uint32_t pos = s_wav.position();
+  uint32_t data = pos > 44 ? pos - 44 : 0;
   uint8_t h[44];
   wav_header(h, data);
   s_wav.seek(0);
@@ -265,12 +274,14 @@ void audio_play_pcm(const int16_t *pcm, size_t n, int ch, int src_rate) {
 }
 
 void audio_stop_playback() { s_stop_play = true; }
+void audio_playback_reset() { s_stop_play = false; }
 bool audio_is_playing() { return s_playing; }
 bool audio_is_busy() { return s_playing || s_mode != CAP_OFF; }
 
 static void wav_play_task(void *arg) {
   String *path = (String *)arg;
   File f = SD_MMC.open(*path, FILE_READ);
+  Serial.printf("[audio] play %s: %s\n", path->c_str(), f ? (String(f.size()) + " bytes").c_str() : "cannot open");
   delete path;
   if (f) {
     f.seek(44);
@@ -286,6 +297,29 @@ static void wav_play_task(void *arg) {
   vTaskDelete(nullptr);
 }
 
+// UI click: ~25 ms decaying 2.5 kHz tone, played by its own task so the LVGL task never blocks.
+static TaskHandle_t s_click_task;
+
+static void click_task(void *) {
+  static int16_t tone[400 * 2], silence[256 * 2] = {};
+  for (int i = 0; i < 400; i++)
+    tone[i * 2] = tone[i * 2 + 1] = (int16_t)(9000.0f * expf(-i / 90.0f) * sinf(2 * PI * 2500 * i / REC_SAMPLE_RATE));
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    if (audio_is_busy() || !xSemaphoreTake(s_spk_mx, 0)) continue;  // never tick into a recording or over speech
+    audio_pa_enable(true);
+    size_t w;
+    i2s_write(I2S_PORT, tone, sizeof tone, &w, portMAX_DELAY);
+    for (int i = 0; i < 8; i++) i2s_write(I2S_PORT, silence, sizeof silence, &w, portMAX_DELAY);  // flush DMA before PA off
+    audio_pa_enable(false);
+    xSemaphoreGive(s_spk_mx);
+  }
+}
+
+void audio_click() {
+  if (s_click_task && g_cfg.touch_sound) xTaskNotifyGive(s_click_task);
+}
+
 void audio_play_wav_file(const String &path) {
   s_stop_play = false;
   xTaskCreatePinnedToCore(wav_play_task, "wavplay", 6144, new String(path), 3, nullptr, CORE_NET);
@@ -299,6 +333,7 @@ bool audio_begin() {
   s_ring = (uint8_t *)heap_caps_malloc(RING_SIZE, MALLOC_CAP_SPIRAM);
   if (!s_ring) return false;
   s_spk_mx = xSemaphoreCreateMutex();
+  pinMode(PIN_PA_EN, OUTPUT);
   audio_pa_enable(false);
 
   i2s_config_t cfg = {};
@@ -324,5 +359,6 @@ bool audio_begin() {
 
   xTaskCreatePinnedToCore(capture_task, "i2s_cap", 6144, nullptr, 6, nullptr, CORE_NET);
   xTaskCreatePinnedToCore(sd_writer_task, "sd_wr", 4096, nullptr, 4, &s_sd_task, CORE_NET);
+  xTaskCreatePinnedToCore(click_task, "click", 3072, nullptr, 3, &s_click_task, CORE_NET);
   return true;
 }

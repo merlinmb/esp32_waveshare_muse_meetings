@@ -196,19 +196,8 @@ void scr_recorder_build(lv_obj_t *page) {
   caption(page, "Flag moment", right_cx, side_y + SIDE_D + 4);
   lv_obj_add_event_cb(s_flag_btn, [](lv_event_t *) {
     if (!rec_active()) { ui_toast("Not recording"); return; }
-    rec_flag_moment();
+    rec_flag_moment();  // saved with the recording; sent to the meetings server after its upload
     ui_toast("Moment flagged");
-    String base = rec_current_base();
-    uint32_t t = rec_elapsed_s();
-    // push the live bookmark without blocking the UI
-    struct A { String b; uint32_t t; };
-    A *a = new A{base, t};
-    xTaskCreatePinnedToCore([](void *p) {
-      A *a = (A *)p;
-      meetings_push_bookmark(a->b, a->t, "Key moment");
-      delete a;
-      vTaskDelete(nullptr);
-    }, "bkmk", 12288, a, 2, nullptr, CORE_NET);
   }, LV_EVENT_CLICKED, nullptr);
 
   // Auto-sync row

@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <Arduino_GFX_Library.h>
 #include "settings.h"
+#include "audio_codec.h"
 
 SemaphoreHandle_t g_lvgl_mutex;
 PanelRev g_panel_rev = PanelRev::V1_SH8601_FT3168;
@@ -56,40 +57,128 @@ void tca_set(uint8_t pin, bool level) {
 static void tca_init() {
   // Only the pins this firmware drives are outputs; the rest stay high-impedance inputs.
   const uint8_t out_mask = (1 << EXIO_LCD_RST) | (1 << EXIO_TOUCH_RST) | (1 << EXIO_LCD_PWR) |
-                           (1 << EXIO_PA_EN) | (1 << EXIO_SD_CS);
+                           (1 << EXIO_SD_CS);
   s_tca_out = (1 << EXIO_SD_CS);  // SD card DAT3/CS must idle high for SD-bus mode
   i2c_write_reg(ADDR_TCA9554, 0x01, s_tca_out);
   i2c_write_reg(ADDR_TCA9554, 0x03, (uint8_t)~out_mask);
 }
 
-static bool touch_read(int16_t &x, int16_t &y) {
+struct TouchSample { int16_t x, y, raw_x, raw_y; bool down; };
+
+static bool touch_read(TouchSample &s) {
   uint8_t b[6];
   if (s_touch_v2) {
     if (!i2c_read_reg(ADDR_CST820, 0x01, b, 6)) return false;
     // b[0]=gesture, b[1]=finger count, b[2..5]=x/y
     if ((b[1] & 0x0F) == 0) return false;
-    x = ((b[2] & 0x0F) << 8) | b[3];
-    y = ((b[4] & 0x0F) << 8) | b[5];
-    x -= V2_X_OFFSET;
+    s.raw_x = ((b[2] & 0x0F) << 8) | b[3];
+    s.raw_y = ((b[4] & 0x0F) << 8) | b[5];
+    s.x = s.raw_x - V2_X_OFFSET;
   } else {
     if (!i2c_read_reg(ADDR_FT3168, 0x02, b, 5)) return false;
     if ((b[0] & 0x0F) == 0) return false;
-    x = ((b[1] & 0x0F) << 8) | b[2];
-    y = ((b[3] & 0x0F) << 8) | b[4];
+    s.raw_x = ((b[1] & 0x0F) << 8) | b[2];
+    s.raw_y = ((b[3] & 0x0F) << 8) | b[4];
+    s.x = s.raw_x;
   }
-  x = constrain(x, 0, LCD_W - 1);
-  y = constrain(y, 0, LCD_H - 1);
+  s.y = s.raw_y;
+  s.x = constrain(s.x, 0, LCD_W - 1);
+  s.y = constrain(s.y, 0, LCD_H - 1);
   return true;
 }
 
+// Touch is polled here every 10 ms, independent of LVGL, which only reads input between frames and
+// would miss most of a swipe while the avatar or level meter keeps it rendering. Every sample is
+// queued so LVGL replays the whole trajectory.
+static QueueHandle_t s_touch_q;
+
+static void touch_task(void *) {
+  bool pressed = false;
+  uint8_t misses = 0;
+  for (;;) {
+    TouchSample s;
+    s.down = touch_read(s);
+    // One empty read mid-gesture (I2C hiccup, controller blip) would end a swipe: release only
+    // after two empty reads in a row.
+    if (s.down) misses = 0;
+    if (s.down || (pressed && ++misses >= 2)) {
+      if (!xQueueSend(s_touch_q, &s, 0)) {  // full: drop the oldest, keep the latest
+        TouchSample old;
+        xQueueReceive(s_touch_q, &old, 0);
+        xQueueSend(s_touch_q, &s, 0);
+      }
+      pressed = s.down;
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// The widget that reacts to a touch at x,y (has its own event handlers, or bubbles to a parent that
+// does), or null for plain backgrounds, which stay silent.
+static lv_obj_t *touch_control(int16_t x, int16_t y) {
+  lv_point_t p = {x, y};
+  lv_obj_t *o = lv_indev_search_obj(lv_layer_top(), &p);
+  if (!o) o = lv_indev_search_obj(lv_screen_active(), &p);
+  for (; o; o = lv_obj_get_parent(o)) {
+    if (lv_obj_get_event_count(o) > 0) return o;
+    if (!lv_obj_has_flag(o, LV_OBJ_FLAG_EVENT_BUBBLE)) return nullptr;
+  }
+  return nullptr;
+}
+
+// A control's visible text for the debug log: its own label text, or its first label child's
+// (symbol glyphs dropped, so only the ASCII words remain).
+static String control_name(lv_obj_t *o) {
+  if (!o) return "background";
+  lv_obj_t *lbl = lv_obj_check_type(o, &lv_label_class) ? o : nullptr;
+  for (uint32_t i = 0; !lbl && i < lv_obj_get_child_count(o); i++) {
+    lv_obj_t *c = lv_obj_get_child(o, i);
+    if (lv_obj_check_type(c, &lv_label_class)) lbl = c;
+  }
+  String out;
+  if (lbl)
+    for (const char *t = lv_label_get_text(lbl); t && *t; t++)
+      if ((uint8_t)*t >= 0x20 && (uint8_t)*t < 0x7F) out += *t;
+  out.trim();
+  return out.length() ? "'" + out + "'" : String("unlabelled control");
+}
+
 static void touch_cb(lv_indev_t *, lv_indev_data_t *d) {
-  int16_t x, y;
-  if (touch_read(x, y)) {
-    d->point.x = x; d->point.y = y;
+  static bool was_pressed = false;
+  static int16_t x0, y0, x1, y1;
+  static uint32_t t0;
+  static String target;
+  static uint16_t samples;
+  TouchSample s;
+  if (!xQueueReceive(s_touch_q, &s, 0)) {  // nothing new: hold the current state
+    d->point.x = x1; d->point.y = y1;
+    d->state = was_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    return;
+  }
+  d->continue_reading = uxQueueMessagesWaiting(s_touch_q) > 0;
+  if (s.down) {
+    d->point.x = s.x; d->point.y = s.y;
     d->state = LV_INDEV_STATE_PRESSED;
     s_last_touch = millis();
+    if (!was_pressed) {
+      lv_obj_t *c = touch_control(s.x, s.y);
+      if (c) audio_click();
+      x0 = s.x; y0 = s.y; t0 = millis(); samples = 0;
+      target = control_name(c);
+      Serial.printf("[ui] touch down at %d,%d (raw %d,%d) on %s\n", s.x, s.y, s.raw_x, s.raw_y, target.c_str());
+    }
+    x1 = s.x; y1 = s.y; samples++;
+    was_pressed = true;
   } else {
+    d->point.x = x1; d->point.y = y1;
     d->state = LV_INDEV_STATE_RELEASED;
+    if (was_pressed) {
+      int dx = x1 - x0, dy = y1 - y0;
+      bool swipe = abs(dx) > 30 || abs(dy) > 30;
+      Serial.printf("[ui] touch up: %s %s after %lu ms (moved %d,%d, %u samples)\n", swipe ? "swipe from" : "tap on",
+                    target.c_str(), (unsigned long)(millis() - t0), dx, dy, samples);
+    }
+    was_pressed = false;
   }
 }
 
@@ -175,6 +264,10 @@ bool display_touch_begin() {
   if (!in) { Serial.println("LVGL input device creation failed"); return false; }
   lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(in, touch_cb);
+  s_touch_q = xQueueCreate(64, sizeof(TouchSample));
+  if (!s_touch_q) { Serial.println("Touch queue creation failed"); return false; }
+  // Above the LVGL task (5) so polling keeps its 10 ms pace while a frame renders.
+  xTaskCreatePinnedToCore(touch_task, "touch", 3072, nullptr, 6, nullptr, CORE_UI);
 
   g_lvgl_mutex = xSemaphoreCreateRecursiveMutex();
   if (!g_lvgl_mutex) { Serial.println("LVGL mutex creation failed"); return false; }

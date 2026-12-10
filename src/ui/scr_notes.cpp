@@ -12,6 +12,7 @@ static String s_sel;
 static uint32_t s_last_refresh = 0;
 static size_t s_last_count = (size_t)-1;
 static bool s_last_sd = false;
+static volatile bool s_sum_busy = false;
 
 static const char *badge(SyncState s, lv_color_t &c) {
   switch (s) {
@@ -42,7 +43,13 @@ static void empty_state(const char *msg, bool retry) {
   lv_obj_set_style_pad_top(l, 40, 0);
   if (retry) {
     lv_obj_t *b = ui_btn(s_list, lv_pct(100), UI_BTN_H, COL_MUSE, LV_SYMBOL_REFRESH "  Retry SD card", COL_BG, &lv_font_montserrat_20);
-    lv_obj_add_event_cb(b, [](lv_event_t *) { sd_request_mount(); ui_toast("Checking SD card..."); }, LV_EVENT_CLICKED, nullptr);
+    // This list is rebuilt every few seconds, so the button gets its busy state at creation, not via a timer.
+    ui_btn_busy(b, sd_mount_pending());
+    lv_obj_add_event_cb(b, [](lv_event_t *e) {
+      sd_request_mount();
+      ui_btn_busy(lv_event_get_target_obj(e), true);
+      ui_toast("Checking SD card...");
+    }, LV_EVENT_CLICKED, nullptr);
   }
 }
 
@@ -178,11 +185,14 @@ void scr_notes_build(lv_obj_t *page) {
     close_modal();
     s_last_count = (size_t)-1;
   });
-  modal_btn(grid, half, "AI Summary", COL_OK, COL_BG, [](lv_event_t *) {
+  modal_btn(grid, half, "AI Summary", COL_OK, COL_BG, [](lv_event_t *e) {
     lv_label_set_text(s_modal_text, "Fetching...");
+    s_sum_busy = true;
+    ui_btn_busy_until(lv_event_get_target_obj(e), [] { return !s_sum_busy; });
     run_async([](String b) {
       String s = meetings_summary(b);
       if (ui_lock(1000)) { lv_label_set_text(s_modal_text, s.c_str()); ui_unlock(); }
+      s_sum_busy = false;
     });
   });
   modal_btn(grid, half, LV_SYMBOL_TRASH "  Delete", COL_REC, COL_TEXT, [](lv_event_t *) {

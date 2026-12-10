@@ -9,9 +9,11 @@
 #include "sd_storage.h"
 #include "settings.h"
 #include "net/wifi_manager.h"
+#include "muse/muse_ble.h"
 
 static XPowersAXP2101 pmu;
 static bool s_pmu_ok = false, s_imu_ok = false;
+static volatile bool s_usb = false;  // USB (VBUS) power present, read from the PMU
 static volatile bool s_nap = false, s_rec = false, s_shake = false, s_lift = false;
 static volatile uint32_t s_activity = 0;
 static float s_last_mag = 1.0f;
@@ -56,6 +58,7 @@ bool power_charging() {
   return c;
 }
 void power_note_activity() { s_activity = millis(); }
+bool power_usb_connected() { return s_usb; }
 bool power_is_napping() { return s_nap; }
 void power_set_recording(bool r) { s_rec = r; if (r) power_note_activity(); }
 bool imu_take_shake() { bool v = s_shake; s_shake = false; return v; }
@@ -93,10 +96,16 @@ static void enter_nap() {
   gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
   esp_sleep_enable_timer_wakeup(300 * 1000);  // poll IMU for motion-wake
-  for (;;) {
+  for (uint32_t n = 0;; n++) {
     esp_light_sleep_start();
     uint32_t cause = esp_sleep_get_wakeup_cause();
     if (cause == ESP_SLEEP_WAKEUP_GPIO) break;
+    if (s_pmu_ok && n % 4 == 0) {  // plugged into USB (~every 1.2 s): wake and stay awake
+      i2c_lock();
+      bool vbus = pmu.isVbusIn();
+      i2c_unlock();
+      if (vbus) break;
+    }
     float m;
     if (imu_read_mag(m)) {
       bool moved = fabsf(m - s_last_mag) > 0.5f;
@@ -114,7 +123,7 @@ static void wake() {
 }
 
 void power_task(void *) {
-  uint32_t lastPmu = 0;
+  uint32_t lastPmu = 0, lastVbus = 0;
   for (;;) {
     imu_poll();
     if (!s_nap && display_last_touch_ms() > s_activity) s_activity = display_last_touch_ms();
@@ -126,13 +135,27 @@ void power_task(void *) {
       pmu.getIrqStatus();
       bool longPress = pmu.isPekeyLongPressIrq(), shortPress = pmu.isPekeyShortPressIrq();
       pmu.clearIrqStatus();
+      bool vbus = s_usb;
+      if (millis() - lastVbus > 1000) { lastVbus = millis(); vbus = pmu.isVbusIn(); }
       i2c_unlock();
+      if (vbus != s_usb) {
+        s_usb = vbus;
+        Serial.printf("[power] USB %s: auto-nap %s\n", vbus ? "connected" : "disconnected", vbus ? "off" : "on");
+        power_note_activity();  // the nap timer starts fresh after unplugging
+      }
       if (longPress) power_shutdown();
-      if (shortPress) {
+      if (shortPress && !muse_pair_open()) {
         enter_nap();
         wake();
       }
     }
+
+    // Never nap during BLE pairing: light sleep drops the Bluetooth link and the screen must stay readable
+    // for the on-device confirmation.
+    if (!s_nap && (muse_pair_open() || muse_pair_confirm_pending())) power_note_activity();
+    // Never auto-nap on USB power: light sleep drops USB serial (flashing, logs) and the Wi-Fi sessions
+    // (Muse link, uploads). The power button still naps on purpose.
+    if (!s_nap && s_usb) power_note_activity();
 
     if (!s_nap && !s_rec && !audio_is_busy() && g_cfg.nap_timeout > 0 &&
         millis() - s_activity > (uint32_t)g_cfg.nap_timeout * 1000) {

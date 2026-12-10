@@ -16,3 +16,11 @@ void wifi_on_wake();                     // call after light-sleep wake: clean d
 void wifi_scan_start();                  // async
 bool wifi_scan_done(std::vector<ScanItem> &out);
 void wifi_join(const String &ssid, const String &pass);  // save to NVS + connect
+
+// Used by BLE setup: the manager stops (re)connecting while held, so scans and joins have the radio to themselves.
+void wifi_setup_hold(bool hold);
+void wifi_setup_disconnect();  // hold the manager and leave the current network (BLE pairing start)
+int wifi_scan_sync(std::vector<ScanItem> &out);          // blocking, with retries; sorted by signal
+// Blocking join; saves the network on success. On failure `reason` is a Muse wifi_failed reason
+// (not_found, wrong_password, timeout).
+bool wifi_join_sync(const String &ssid, const String &pass, uint32_t timeout_ms, String &reason);

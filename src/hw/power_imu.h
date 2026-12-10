@@ -5,6 +5,7 @@
 bool power_begin();
 int power_battery_pct();
 bool power_charging();
+bool power_usb_connected();          // USB power present (auto-nap is off while true)
 void power_note_activity();          // resets nap timer
 bool power_is_napping();
 void power_set_recording(bool rec);  // blocks nap while true

@@ -5,12 +5,13 @@
 #define MAX_WIFI 5
 
 struct Settings {
-  String muse_cookie, tts_url, tts_model, tts_voice;
+  String muse_sdk_token, tts_url, tts_key, tts_model, tts_voice;
   bool tts_enabled = true;
-  String meetings_url, meetings_key, mcp_url;
+  String meetings_url, meetings_key;
   uint8_t brightness = 80, mic_gain = 6, speaker_vol = 70;
   uint16_t nap_timeout = 60;
   bool auto_sync = true;
+  bool touch_sound = true;
 };
 
 extern Settings g_cfg;
