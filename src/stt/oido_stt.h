@@ -12,7 +12,8 @@ void oido_stt_begin();   // after settings_load(), sd_begin() and audio_begin():
 void oido_stt_apply();   // the settings changed: load, reload or unload to match g_cfg
 bool oido_stt_ready();   // models loaded
 bool oido_stt_loading(); // enabled and still installing / loading (false once ready, failed or off)
-bool oido_stt_busy();    // a Talk to Muse utterance is being heard or transcribed (until its text is handed to Muse)
+bool oido_stt_engine_up(); // the engine holds memory (loading or loaded); false while paused for BLE pairing
+bool oido_stt_busy();   // a Talk to Muse utterance is being heard or transcribed (until its text is handed to Muse)
 String oido_stt_status();  // one line for the web portal
 String oido_stt_last();    // last final transcript
 

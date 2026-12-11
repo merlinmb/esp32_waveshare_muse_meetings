@@ -1,6 +1,6 @@
 #pragma once
 #define LV_CONF_H
-#define LV_COLOR_DEPTH 16
+#define LV_COLOR_FORMAT_DEFAULT LV_COLOR_FORMAT_RGB565  /* 16-bit; replaces LV_COLOR_DEPTH 16 (deprecated in LVGL 9.5+) */
 #define LV_USE_STDLIB_MALLOC LV_STDLIB_BUILTIN
 #define LV_MEM_SIZE (192 * 1024)
 #define LV_MEM_POOL_INCLUDE <esp_heap_caps.h>

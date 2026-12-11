@@ -12,6 +12,7 @@
 #include "board_config.h"
 #include "hw/audio_codec.h"
 #include "hw/sd_storage.h"
+#include "muse/muse_ble.h"
 #include "tasr_nemo.h"
 #include "tinyasr.h"
 extern "C" {
@@ -32,6 +33,7 @@ static SemaphoreHandle_t s_mx;      // guards s_status and s_last
 static String s_status = "Off", s_last;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_running = false, s_ready = false, s_failed = false, s_check_paths = false;
+static volatile bool s_engine_up = false;  // from the start of load() to the end of unload(): engine memory is held
 
 // engine (STT task only)
 static const void *s_map;
@@ -81,6 +83,7 @@ String oido_stt_last() { return s_mx ? get_str(s_last) : String(); }
 bool oido_stt_ready() { return s_ready; }
 bool oido_stt_loading() { return g_cfg.oido_stt_enabled && s_running && !s_ready; }
 bool oido_stt_busy() { return s_listening; }
+bool oido_stt_engine_up() { return s_engine_up; }
 
 // ---- engine memory hooks ---------------------------------------------------------------------------------------
 // kind 1 = hot work buffers: internal RAM while plenty is left (MALLOC_CAP_DEFAULT keeps them out of the DMA
@@ -276,10 +279,12 @@ static void unload() {
   if (s_map) spi_flash_munmap(s_map_h);
   s_map = nullptr;
   s_loaded_tnm = s_loaded_tlm = "";
+  s_engine_up = false;
 }
 
 static bool load() {
   const uint32_t t0 = millis();
+  s_engine_up = true;  // before the first allocation: BLE pairing waits until unload() clears it
   const size_t ps0 = free_psram(), in0 = free_internal();
   set_status("Loading the speech model");
   s_loaded_tnm = g_cfg.oido_tnm_path;
@@ -463,6 +468,16 @@ static void stt_task(void *) {
       }
     }
     if (!want) { unload(); continue; }
+    // BLE pairing needs the internal RAM the engine holds (the BT controller's init aborts without it): step aside
+    // until the setup window closes, then load again. An utterance in progress finishes first.
+    if (muse_pair_active() && !s_listening) {
+      if (s_engine_up) {
+        unload();
+        set_status("Paused while Bluetooth pairing runs");
+      }
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
     if (!s_m) {
       if (!load()) {
         unload();

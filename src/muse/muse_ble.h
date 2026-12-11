@@ -9,6 +9,7 @@ enum class MusePairPhase : uint8_t { Closed, Advertising, Connected, Pairing, Do
 void muse_pair_start(uint32_t window_ms = 600000);
 void muse_pair_stop();
 bool muse_pair_open();                          // a setup window is open
+bool muse_pair_active();                        // pairing was asked for and its task still runs (waiting, open or closing)
 bool muse_pair_confirm_pending();               // the app asked for a press: show the Confirm prompt
 void muse_pair_confirm(bool accept);            // the user's answer on the device (true = pair)
 MusePairPhase muse_pair_phase();

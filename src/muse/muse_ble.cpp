@@ -10,6 +10,8 @@
 #include "net/wifi_manager.h"
 #include "board_config.h"
 #include "settings.h"
+#include "stt/oido_stt.h"
+#include <esp_heap_caps.h>
 
 // GATT layout and framing from the muse-gadget-sdk (esp32/main/ble_server.c)
 #define SERVICE_UUID "7fdd3d1c-38ea-46cf-8b46-314ecf5f240c"
@@ -417,7 +419,9 @@ static void radio_start() {
   adv->setScanResponseData(sr);
   adv->start();
   s_radio_on = true;
-  Serial.printf("[pair] advertising as %s\n", id.ble_name().c_str());
+  Serial.printf("[pair] advertising as %s (internal RAM free %u, largest block %u)\n", id.ble_name().c_str(),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT));
 }
 
 static void radio_stop() {
@@ -432,16 +436,44 @@ static void radio_stop() {
   s_asm.reset();
 }
 
+// NimBLEDevice::init() wraps esp_bt_controller_init() in ESP_ERROR_CHECK, so a failed allocation there aborts the
+// whole firmware (and, while unpaired, every boot: a boot loop). Check memory first and refuse softly instead.
+// On-chip STT holds internal RAM while loaded; it unloads itself once it sees muse_pair_active(), so wait for that.
+#define BLE_MIN_INTERNAL (64 * 1024)   // free internal RAM (plain-malloc heap, not the DMA reserve) to start BLE
+#define BLE_MIN_BLOCK (16 * 1024)      // largest free internal block
+#define BLE_MEM_WAIT_MS 60000          // STT may be mid-load (a first install copies the model into flash)
+static bool ble_memory_ready() {
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT;
+  const uint32_t t0 = millis();
+  bool said = false;
+  while (oido_stt_engine_up() && millis() - t0 < BLE_MEM_WAIT_MS && !s_want_stop) {
+    if (!said) { Serial.println("[pair] waiting for speech-to-text to release its memory"); said = true; }
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+  if (s_want_stop) return false;
+  const size_t free_b = heap_caps_get_free_size(caps), block = heap_caps_get_largest_free_block(caps);
+  Serial.printf("[pair] internal RAM before BLE start: %u free, largest block %u%s\n", (unsigned)free_b,
+                (unsigned)block, oido_stt_engine_up() ? " (speech-to-text still loaded)" : "");
+  if (free_b >= BLE_MIN_INTERNAL && block >= BLE_MIN_BLOCK) return true;
+  Serial.println("[pair] not enough internal RAM to start Bluetooth: pairing not started");
+  return false;
+}
+
 static void pair_task(void *) {
   RxPacket p;
   for (;;) {
     if (s_want_start) {
       s_want_start = false;
       if (!s_radio_on) {
-        s_window_end = millis() + s_start_window_ms;
-        s_open = true;
-        s_phase = MusePairPhase::Advertising;
-        radio_start();
+        if (ble_memory_ready()) {
+          s_window_end = millis() + s_start_window_ms;
+          s_open = true;
+          s_phase = MusePairPhase::Advertising;
+          radio_start();
+        } else {
+          s_phase = s_want_stop ? MusePairPhase::Closed : MusePairPhase::Failed;
+          s_want_stop = false;
+        }
       }
     }
     if (s_radio_on) {
@@ -515,6 +547,7 @@ void muse_pair_start(uint32_t window_ms) {
 }
 void muse_pair_stop() { s_want_stop = true; }
 bool muse_pair_open() { return s_open; }
+bool muse_pair_active() { return s_task_alive; }
 bool muse_pair_confirm_pending() { return s_confirm_wait && s_radio_on && s_pair.confirmationRequired(); }
 void muse_pair_confirm(bool accept) { s_confirm_action = accept ? 1 : 2; }
 MusePairPhase muse_pair_phase() { return s_phase; }
