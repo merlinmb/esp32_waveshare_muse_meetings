@@ -50,6 +50,7 @@ static uint32_t s_react_until = 0;
 static MuseState s_state = MuseState::Idle;
 static AvatarReaction s_applied_react = AvatarReaction::None;
 static bool s_applied = false;
+static uint32_t s_applied_ms = 0;
 static float s_mouth = 0;
 
 void muse_avatar_react(AvatarReaction r) {
@@ -92,7 +93,7 @@ static void apply(MuseState st, AvatarReaction react) {
 
   switch (st) {
     case MuseState::Listening: eh = s_eye_h * 1.2f; ew = s_eye_w * 1.05f; break;
-    case MuseState::Thinking: idle = true; mood = TIRED; col = COL_WARN; break;
+    case MuseState::Thinking: mood = TIRED; col = COL_WARN; break;  // still eyes: on-chip STT needs the CPU and memory bus
     case MuseState::Speaking: mood = HAPPY; col = COL_SPEAK; break;
     case MuseState::Sleeping: asleep = true; blink = false; mood = TIRED; col = lv_color_hex(0x1E5560); break;
     default: idle = true; break;
@@ -104,9 +105,9 @@ static void apply(MuseState st, AvatarReaction react) {
   e.setWidth(ew, ew);
   e.setHeight(eh, eh);
   e.setMood(mood);
-  e.setAutoblinker(blink, 2, 4);
+  e.setAutoblinker(blink && st != MuseState::Thinking, 2, 4);
   e.setCuriosity(st == MuseState::Idle);
-  if (idle) e.setIdleMode(true, st == MuseState::Thinking ? 0 : 2, st == MuseState::Thinking ? 1 : 3);
+  if (idle) e.setIdleMode(true, 2, 3);
   else { e.setIdleMode(false); e.setPosition(0); }
   if (asleep) e.close(); else e.open();
   if (react == AvatarReaction::Happy) e.anim_laugh();
@@ -114,6 +115,7 @@ static void apply(MuseState st, AvatarReaction react) {
   s_state = st;
   s_applied_react = react;
   s_applied = true;
+  s_applied_ms = lv_tick_get();
 }
 
 static void tick(lv_timer_t *) {
@@ -128,6 +130,9 @@ static void tick(lv_timer_t *) {
     int h = s_eye_h * 1.1f + (int)(audio_mic_level() * s_eye_h * 0.3f);
     s_eyes->setHeight(h, h);
   }
+
+  // Thinking: let the eyes settle for half a second, then stop drawing so on-chip STT gets the CPU and memory bus
+  if (st == MuseState::Thinking && s_react == AvatarReaction::None && now - s_applied_ms > 500) return;
 
   unsigned long before = s_eyes->fpsTimer;
   s_eyes->update();

@@ -5,6 +5,7 @@
 #include "net/muse_unchained.h"
 #include "hw/power_imu.h"
 #include "hw/audio_codec.h"
+#include "stt/oido_stt.h"
 
 static lv_obj_t *s_state_lbl, *s_reply, *s_ptt, *s_ptt_lbl;
 static bool s_boot_prev = false;
@@ -41,22 +42,25 @@ static void avatar_event(lv_event_t *e) {
 
 static void tick(lv_timer_t *) {
   static MuseState last_st = (MuseState)255;
-  static int last_on = -1;
+  static int last_on = -1, last_stt = -1;
   MuseState st = muse_state();
   bool on = muse_auth() == MuseAuth::Ok;
-  if (st != last_st || (int)on != last_on) {
+  bool stt_loading = oido_stt_loading();  // on-chip STT is still being installed / loaded
+  if (st != last_st || (int)on != last_on || (int)stt_loading != last_stt) {
     last_st = st;
     last_on = on;
+    last_stt = stt_loading;
     ui_set_text(s_state_lbl, state_name(st));
     lv_obj_set_style_text_color(s_state_lbl,
       st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE : COL_DIM, 0);
-    // Not connected: grey the button out and stop it taking presses (unless a capture is already running)
-    bool enabled = on || st == MuseState::Listening;
+    // Not connected, or the speech model still loading: grey the button out and stop it taking presses (unless a
+    // capture is already running)
+    bool enabled = (on && !stt_loading) || st == MuseState::Listening;
     if (enabled) lv_obj_remove_state(s_ptt, LV_STATE_DISABLED);
     else lv_obj_add_state(s_ptt, LV_STATE_DISABLED);
     lv_obj_set_style_bg_color(s_ptt, !enabled ? COL_CARD2 : st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
     lv_obj_set_style_text_color(s_ptt_lbl, enabled ? COL_BG : COL_DIM, 0);
-    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : "Talk to Muse");
+    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : stt_loading ? "Loading speech model..." : "Talk to Muse");
   }
 
   static String last;

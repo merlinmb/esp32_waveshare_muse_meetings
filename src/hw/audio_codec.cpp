@@ -230,9 +230,17 @@ void rec_flag_moment() {
   });
 }
 
-void ptt_start() {
+bool ptt_reserve() {
   if (!s_ptt) s_ptt = (int16_t *)heap_caps_malloc(PTT_MAX_SAMPLES * 2, MALLOC_CAP_SPIRAM);
-  if (!s_ptt || s_mode != CAP_OFF) return;
+  return s_ptt != nullptr;
+}
+const int16_t *ptt_live(size_t &n) {
+  n = s_ptt_n;
+  return s_ptt;
+}
+
+void ptt_start() {
+  if (!ptt_reserve() || s_mode != CAP_OFF) return;
   s_ptt_n = 0;
   s_mode = CAP_PTT;
 }

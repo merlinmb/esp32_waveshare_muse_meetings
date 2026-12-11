@@ -1,0 +1,18 @@
+{
+  "name": "tinyasr",
+  "version": "2.0.0",
+  "description": "Oido on-chip speech-to-text engine (tinyasr), copied (small local changes, see README) from github.com/lokutor-ai/oido esp32/components/tinyasr",
+  "license": "GPL-3.0-only",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "flags": [
+      "-O2",
+      "-ffp-contract=off",
+      "-Wno-unused-function",
+      "-DTASR_LM_MAXB=4",
+      "-DTASR_LM_MAXK=4",
+      "-include sdkconfig.h"
+    ]
+  }
+}

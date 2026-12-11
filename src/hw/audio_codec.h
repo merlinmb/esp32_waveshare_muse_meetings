@@ -19,6 +19,8 @@ void rec_flag_moment();                   // adds highlight to sidecar
 // Push-to-talk capture (PSRAM buffer, 16 kHz mono)
 void ptt_start();
 int16_t *ptt_stop(size_t &samples);       // returns PSRAM buffer (owned by audio module, valid until next ptt_start)
+bool ptt_reserve();                       // allocate the PTT buffer now (otherwise done by the first ptt_start)
+const int16_t *ptt_live(size_t &samples); // buffer and samples captured so far, readable while capturing
 
 // Playback
 void audio_play_pcm(const int16_t *pcm, size_t n, int channels, int src_rate);  // blocking, streamable

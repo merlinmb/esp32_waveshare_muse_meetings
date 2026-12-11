@@ -48,6 +48,9 @@ void settings_load() {
   g_cfg.nap_timeout = p.getUShort("nap_timeout", 60);
   g_cfg.auto_sync = p.getBool("auto_sync", true);
   g_cfg.touch_sound = p.getBool("touch_sound", true);
+  g_cfg.oido_stt_enabled = p.getBool("oido_en", true);  // NVS keys are at most 15 characters
+  g_cfg.oido_tnm_path = pstr(p, "oido_tnm", "/models/oido_v2b.tnm");
+  g_cfg.oido_tlm_path = pstr(p, "oido_tlm", "/models/oido_v2.tlm");
   p.end();
 }
 
@@ -70,6 +73,9 @@ void settings_save() {
   p.putUShort("nap_timeout", g_cfg.nap_timeout);
   p.putBool("auto_sync", g_cfg.auto_sync);
   p.putBool("touch_sound", g_cfg.touch_sound);
+  p.putBool("oido_en", g_cfg.oido_stt_enabled);
+  p.putString("oido_tnm", g_cfg.oido_tnm_path);
+  p.putString("oido_tlm", g_cfg.oido_tlm_path);
   p.end();
 }
 

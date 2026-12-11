@@ -12,6 +12,7 @@
 #include "muse/muse_ble.h"
 #include "muse/muse_link.h"
 #include "muse/muse_store.h"
+#include "stt/oido_stt.h"
 
 // Muse gadget session, ported from the facebookincubator/muse-gadget-sdk:
 //   pair with the Muse app over BLE (muse_ble.cpp)  ->  device token  ->  GET /fetch_vms  ->
@@ -66,10 +67,31 @@ void muse_unpair() {
   s_wake = true;
 }
 
+// On-chip speech-to-text (Oido, when enabled and loaded): the words appear on the reply card while you speak, and
+// Muse gets the transcript as a text turn instead of the recording. Without it the recording is sent as before.
+static volatile bool s_stt_live = false;  // this push-to-talk is being transcribed on the device
+
+static void stt_partial(const String &t) { set_locked(s_reply, "You: " + t + "..."); }
+
+static void stt_done(const String &t) {  // runs on the STT task
+  if (t.isEmpty()) {
+    set_locked(s_reply, "Sorry, I didn't catch that.");
+    s_state = MuseState::Idle;
+    err("No speech recognised - try again");
+    return;
+  }
+  set_locked(s_transcript, t);
+  set_locked(s_reply, "You: " + t);
+  Job j{nullptr, 0, new String(t)};
+  if (xQueueSend(s_q, &j, 0) != pdTRUE) { delete j.text; s_state = MuseState::Idle; err("Muse is busy - try again"); }
+}
+
 void muse_ptt_begin() {
   if (s_state != MuseState::Idle && s_state != MuseState::Speaking) return;
+  if (oido_stt_loading()) { err("The speech model is still loading"); return; }
   muse_interrupt();
   ptt_start();
+  s_stt_live = oido_stt_listen_start(stt_partial);
   s_state = MuseState::Listening;
   power_note_activity();
 }
@@ -78,8 +100,15 @@ void muse_ptt_end() {
   if (s_state != MuseState::Listening) return;
   size_t n;
   int16_t *pcm = ptt_stop(n);
-  if (n < REC_SAMPLE_RATE / 4) { s_state = MuseState::Idle; return; }  // ignore taps < 250 ms
+  bool stt = s_stt_live;
+  s_stt_live = false;
+  if (n < REC_SAMPLE_RATE / 4) {  // ignore taps < 250 ms
+    if (stt) oido_stt_listen_cancel();
+    s_state = MuseState::Idle;
+    return;
+  }
   s_state = MuseState::Thinking;
+  if (stt && oido_stt_listen_finish(n, stt_done)) return;  // stt_done queues the text turn
   Job j{pcm, n, nullptr};
   xQueueSend(s_q, &j, 0);
 }

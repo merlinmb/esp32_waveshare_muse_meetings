@@ -15,6 +15,7 @@
 #include "net/muse_unchained.h"
 #include "net/meetings_sync.h"
 #include "net/web_portal.h"
+#include "stt/oido_stt.h"
 #include "ui/ui_manager.h"
 
 static volatile bool s_ntp_synced = false;
@@ -115,6 +116,7 @@ void setup() {
   muse_begin();
   meetings_begin();
   web_portal_begin();
+  oido_stt_begin();  // on-chip speech-to-text for Talk to Muse, when enabled (loads in its own task)
   xTaskCreatePinnedToCore(time_task, "time", 4096, nullptr, 1, nullptr, CORE_NET);
   Serial.println("[boot] Startup complete");
 }

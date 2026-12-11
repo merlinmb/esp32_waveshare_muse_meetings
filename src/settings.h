@@ -12,6 +12,9 @@ struct Settings {
   uint16_t nap_timeout = 60;
   bool auto_sync = true;
   bool touch_sound = true;
+  // On-chip speech-to-text (Oido): Talk to Muse sends the transcript instead of the recording
+  bool oido_stt_enabled = true;
+  String oido_tnm_path = "/models/oido_v2b.tnm", oido_tlm_path = "/models/oido_v2.tlm";
 };
 
 extern Settings g_cfg;

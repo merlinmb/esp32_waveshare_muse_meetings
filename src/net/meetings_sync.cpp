@@ -7,6 +7,7 @@
 #include "hw/audio_codec.h"
 #include "settings.h"
 #include "board_config.h"
+#include "stt/oido_stt.h"
 
 static std::function<void(const String &)> s_toast;
 static volatile bool s_busy = false;
@@ -71,6 +72,7 @@ static bool upload_one(const String &base) {
   bool done = start >= 0 && off >= size;  // finished by an earlier attempt whose last reply we never saw
   int fails = 0;
   while (!done) {
+    while (oido_stt_busy()) vTaskDelay(pdMS_TO_TICKS(200));  // leave the CPU and Wi-Fi to on-chip STT until its text is sent
     size_t n = min(UPLOAD_CHUNK_BYTES, size - off);
     bool last = off + n >= size;
     HTTPClient http;
@@ -167,6 +169,7 @@ static void sync_task(void *) {
     if (g_cfg.meetings_url.isEmpty()) { waiting("no meetings server URL set"); continue; }
     if (g_cfg.meetings_key.isEmpty()) { waiting("no upload token set (the server's UPLOAD_TOKEN)"); continue; }
     if (rec_active()) { waiting("recording in progress"); continue; }
+    if (oido_stt_busy()) { waiting("Talk to Muse in progress"); continue; }
     if (!wifi_wait_ready(3000)) { waiting("no Wi-Fi"); continue; }
     waiting(nullptr);
     String base;

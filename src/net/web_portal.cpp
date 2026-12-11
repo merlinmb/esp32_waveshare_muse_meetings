@@ -9,6 +9,7 @@
 #include "hw/sd_storage.h"
 #include "net/muse_unchained.h"
 #include "muse/muse_store.h"
+#include "stt/oido_stt.h"
 #include "board_config.h"
 
 static WebServer server(80);
@@ -49,6 +50,26 @@ a.onclick=function(){document.querySelector('[name=ssid]').value=n.ssid;document
 li.appendChild(a);u.appendChild(li)})}).catch(function(){setTimeout(poll,3000)})}
 scan();
 </script>)HTML";
+
+// Live on-chip STT status and the last transcript, refreshed every 2 s while the page is open.
+static const char STT_JS[] PROGMEM = R"HTML(<script>
+(function poll(){fetch('/stt').then(function(r){return r.json()}).then(function(d){
+document.getElementById('stt').textContent=d.status;
+document.getElementById('stt_last').textContent=d.last?'Last heard: "'+d.last+'"':''}).catch(function(){})
+.then(function(){setTimeout(poll,2000)})})();
+</script>)HTML";
+
+static void handle_stt() {
+  JsonDocument doc;
+  doc["enabled"] = g_cfg.oido_stt_enabled;
+  doc["ready"] = oido_stt_ready();
+  doc["status"] = oido_stt_status();
+  doc["last"] = oido_stt_last();
+  String out;
+  serializeJson(doc, out);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", out);
+}
 
 static bool s_scan_pending = false;
 static uint32_t s_scan_t0 = 0;
@@ -94,6 +115,13 @@ static void handle_root() {
        "<label><input type=checkbox style=width:auto name=tts_enabled" + (g_cfg.tts_enabled ? " checked" : "") + "> Enabled</label>";
   h += "<h2>Device</h2><label><input type=checkbox style=width:auto name=touch_sound" +
        String(g_cfg.touch_sound ? " checked" : "") + "> Click sound on touch</label>";
+  h += "<h2>On-chip speech-to-text</h2><p class=card><span id=stt>" + esc(oido_stt_status()) +
+       "</span><br><span id=stt_last></span></p><label><input type=checkbox style=width:auto name=oido_stt_enabled" +
+       String(g_cfg.oido_stt_enabled ? " checked" : "") +
+       "> On-Chip Speech-to-Text (O&iacute;do): Talk to Muse sends the words recognised on the device instead of the recording</label>" +
+       field("oido_tnm_path", "Acoustic model on the SD card (.tnm; copied into flash once)", g_cfg.oido_tnm_path) +
+       field("oido_tlm_path", "Language model on the SD card (.tlm; blank = none, slightly less accurate)", g_cfg.oido_tlm_path) +
+       FPSTR(STT_JS);
   h += "<h2>Meetings</h2>" + field("meetings_url", "Server URL", g_cfg.meetings_url) +
        field("meetings_key", "Upload token (blank = keep current)", "");
   h += "<button>Save</button></form><h2>Recordings</h2><ul>";
@@ -114,7 +142,17 @@ static void handle_save() {
   g_cfg.tts_enabled = server.hasArg("tts_enabled");
   g_cfg.touch_sound = server.hasArg("touch_sound");
   if (has("meetings_url")) g_cfg.meetings_url = server.arg("meetings_url");
+  bool stt_en = server.hasArg("oido_stt_enabled");
+  String tnm = has("oido_tnm_path") ? server.arg("oido_tnm_path") : g_cfg.oido_tnm_path;  // blank keeps the current
+  String tlm = server.hasArg("oido_tlm_path") ? server.arg("oido_tlm_path") : g_cfg.oido_tlm_path;
+  tnm.trim();
+  tlm.trim();
+  bool stt_changed = stt_en != g_cfg.oido_stt_enabled || tnm != g_cfg.oido_tnm_path || tlm != g_cfg.oido_tlm_path;
+  g_cfg.oido_stt_enabled = stt_en;
+  g_cfg.oido_tnm_path = tnm;
+  g_cfg.oido_tlm_path = tlm;
   settings_save();
+  if (stt_changed) oido_stt_apply();
   if (has("ssid")) wifi_join(server.arg("ssid"), server.arg("pass"));
   server.sendHeader("Location", "/");
   server.send(303);
@@ -148,6 +186,7 @@ static void web_task(void *) {
   server.on("/scan", HTTP_GET, handle_scan);
   server.on("/save", HTTP_POST, handle_save);
   server.on("/dl", HTTP_GET, handle_download);
+  server.on("/stt", HTTP_GET, handle_stt);
   server.onNotFound(handle_not_found);
   server.begin();
   for (;;) {

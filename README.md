@@ -4,7 +4,8 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (368×448 AMOLED, ES831
 
 1. **AI meeting recorder** – 16 kHz mono WAV + JSON sidecar on SD, resumable auto-upload to the meeting-buddy server (`meetings.mgbeets.com`).
 2. **Phone-free Meta Muse agent ("Unchained")** – pairs with the Muse app as a community gadget and talks to Muse through the [muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk) protocol (SDK token, BLE pairing, Noise-encrypted tunnel), speech-friendly prompt wrapper, local OpenAI-compatible TTS (Kokoro-82M) decoded with Helix MP3.
-3. **LVGL 9 touch UI** – 4 screens (Muse, Record, Library, Settings) reachable from a large bottom tab bar or by swiping, [RoboEyes](https://github.com/FluxGarage/RoboEyes) animated face, 16-bar recording level meter, on-device Wi-Fi keyboard.
+3. **On-chip speech-to-text** – [Oído](https://github.com/lokutor-ai/oido) (`tinyasr`) transcribes Talk to Muse on the ESP32-S3 itself, so Muse gets text instead of a WAV.
+4. **LVGL 9 touch UI** – 4 screens (Muse, Record, Library, Settings) reachable from a large bottom tab bar or by swiping, [RoboEyes](https://github.com/FluxGarage/RoboEyes) animated face, 16-bar recording level meter, on-device Wi-Fi keyboard.
 
 > **Status:** pairing, registration and voice turns with a live Muse work. Watch the serial log on first use (see *Serial log* below).
 
@@ -12,7 +13,7 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (368×448 AMOLED, ES831
 - Two board revisions are auto-detected at boot by I²C probing: **V1** `SH8601` + `FT3168` (0x38), **V2** `CO5300` + `CST820` (0x15, 16-px X offset).
 - Pins and addresses: `include/board_config.h`. Brightness uses MIPI DCS `0x51` (no PWM backlight).
 - Keep UI inside the ~55 px rounded corners (`UI_SAFE` = 24 px plus status-bar insets). Layout constants (status bar, tab bar, content area, 56 px touch targets) live in `src/ui/ui_theme.h`.
-- Core split: **Core 1** = LVGL, touch, IMU/power. **Core 0** = I²S capture, SD writer, Wi-Fi, Muse, TTS, uploads.
+- Core split: **Core 1** = LVGL, touch, IMU/power. **Core 0** = I²S capture, SD writer, Wi-Fi, Muse, TTS, uploads, on-chip STT (lowest priority).
 - All big buffers (LVGL draw buffers, 512 KB audio ring, PTT buffer, JSON docs) live in PSRAM.
 - Uses the legacy `driver/i2s.h` API with `platform = espressif32@^6.9.0` (Arduino-ESP32 2.x). I²S runs at a fixed 16 kHz full duplex; TTS audio is resampled to 16 kHz.
 - **Audio:** ES8311 initialised with the register sequence from Waveshare's `15_ES8311` example (same on V1 and V2). The speaker amplifier enable is **GPIO46**, not the TCA9554 expander.
@@ -26,7 +27,7 @@ cp include/secrets.h.example include/secrets.h   # optional first-boot defaults 
 pio run -t upload
 pio device monitor
 ```
-Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB each, littlefs ~6.9 MB.
+Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB each, `oido` ~6.8 MB (data, subtype 0x40) holding the speech model. It replaced the unused `littlefs` partition, so a device built before that needs one USB flash to take the new table.
 
 ## First-time setup
 `include/secrets.h` holds first-boot defaults. Values saved later in the web portal or on the device (NVS) take precedence, except that an empty saved value falls back to `secrets.h` for the TTS and meetings URL/keys.
@@ -57,7 +58,7 @@ Following the SDK's post-pairing rules:
 - **Keep-alive:** a `link.heartbeat` goes out after each successful registration and every 24 h; without it Muse drops the session after a few seconds.
 - **Token refresh:** the device token is refreshed only when Muse rejects it, retrying from 1 min doubling to 30 min, or after 30 days of uptime. A periodic refresh never unpairs the device.
 - **VM choice:** the preferred VM, then the default, then the first one.
-- **Voice turns:** a voice note is sent to `/chat/stream` with the device's `node_id` as a 16 kHz WAV. Muse does not speak gadget replies, so the device speaks them through its own TTS (below).
+- **Voice turns:** with on-chip STT ready (below), the transcript is sent to `/chat/stream` as a text turn; otherwise the voice note goes as a 16 kHz WAV. Either way it carries the device's `node_id`. Muse does not speak gadget replies, so the device speaks them through its own TTS (below).
 
 Muse only records the SDK token at pairing time: after changing it, use **Unpair** and pair again. Tokens are stored in NVS (not encrypted). TLS to `api.muse.ai` and the Noise host is verified against the DigiCert Global Root G2 anchor in `src/muse/muse_ca.h`, so the clock must be set (NTP) before connecting.
 
@@ -83,7 +84,7 @@ The device talks to the [AI Meeting Buddy](https://github.com/merlinmb/esp32_ai-
 
 **Upload queue:**
 - Recordings are queued in `/sync_queue.json` on the SD card: automatically when one stops (auto-sync on), from the Library, or all at once with Settings → *Upload recordings*.
-- A background task uploads one recording at a time when Wi-Fi, the token and the SD card are ready and nothing is recording.
+- A background task uploads one recording at a time when Wi-Fi, the token and the SD card are ready and nothing is recording. Uploads pause while a Talk to Muse utterance is being heard and transcribed on the device (between 256 KB chunks for one already running).
 - A failed upload is retried after 1 min and resumes where it stopped. Queue entries whose WAV no longer exists are dropped.
 
 **Reading back:** the device calls the REST API that the server's `mcp-server` wraps, directly with the same token (no MCP session needed).
@@ -91,8 +92,17 @@ The device talks to the [AI Meeting Buddy](https://github.com/merlinmb/esp32_ai-
 - `GET /api/notes/<id>`: a recording's processed note, for the Library's *AI Summary*.
 - `POST /api/ask`: answers from your notes (available in code, not yet in the UI).
 
+### On-chip speech-to-text (Oído)
+Talk to Muse is transcribed on the device by the [Oído](https://github.com/lokutor-ai/oido) streaming engine (`lib/tinyasr`, copied from the upstream repo with small local changes listed in its README), so Muse receives a text turn.
+
+- **Models:** put `oido_v2b.tnm` (acoustic model, ~5.9 MB) and `oido_v2.tlm` (language model, ~1.3 MB) on the SD card under `/models/` ([Hugging Face](https://huggingface.co/lokutor-ai/oido-v2-realtime-int4)). On first use the `.tnm` is copied into the `oido` flash partition (about a minute; progress in the web portal) and memory-mapped from then on; it is copied again only when the file on the card changes. The `.tlm` is read into PSRAM at each start when it fits, otherwise decoding is greedy (somewhat less accurate).
+- **Settings:** web portal → *On-chip speech-to-text*: the *On-Chip Speech-to-Text (Oído)* switch (on by default), the two model paths and a status line with the last transcript. With STT off or not ready, Talk to Muse sends the WAV as before.
+- **Memory:** the engine's streaming state and as many weights as fit go to PSRAM (about 25% of the weights; the rest are read from flash). Its GEMM work buffers (~27 KB) are lent internal RAM only for the duration of an utterance. The STT task has a 13 KB stack.
+- **Speed:** about 1.75× real time on this board (upstream measures 0.54 on a bare ESP-IDF build with all weights in PSRAM and a 64 KB data cache), so the text follows a 10 s utterance by roughly 8 s. While Muse is thinking the avatar stays still to leave the CPU and memory bus to the engine.
+- **Licences:** the engine code is GPL-3.0 (`lib/tinyasr/LICENSE`); the model files are CC BY-NC-SA 4.0 with Lokutor's terms (non-commercial) and are not part of this repository.
+
 ## Usage
-- **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse; `BOOT` then shows why. tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
+- **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse or the speech model is still loading (*Loading speech model...*); `BOOT` then shows why. While you speak the recognised words appear as you go; Muse gets the text only after the whole utterance is transcribed. tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
 - **Record:** big red button starts/stops, left button pauses/resumes, right button flags a key moment, plus an auto-sync toggle. The level meter only moves while recording. On this page `BOOT` toggles recording.
 - **Recordings:** tap an item to play, upload, read the AI summary, or delete.
 - **Settings:**
@@ -115,6 +125,7 @@ The device talks to the [AI Meeting Buddy](https://github.com/merlinmb/esp32_ai-
 | `[ui]` | touches (what was hit, tap or swipe), screen changes, toasts |
 | `[pair]`, `[muse-api]`, `[link]`, `[muse]` | pairing, VM lookup, Noise link, registration, heartbeat, chat turns, upload size/speed |
 | `[tts]` | MP3 bytes, frames decoded, buffer underruns, timing |
+| `[stt]` | speech model install/load, memory, per utterance: seconds of speech, compute time (RTF), delay after release, transcript |
 | `[audio]`, `[rec]` | playback of SD files, saved recordings |
 | `[sync]`, `[meetings]` | upload queue (why it waits), chunk progress, server replies |
 | `[power]` | USB connected or disconnected |
@@ -126,4 +137,4 @@ The boot line names the reset reason, for example `crash (panic)` or `task watch
 TLS to the Muse API and the Noise host is verified (see above). Other TLS connections (TTS, meetings server) use `setInsecure()` (encrypted, server not verified) – see `src/net/http_util.h`; swap in a CA bundle/pinned certs for production. The setup portal has no authentication; use it on trusted networks only.
 
 ## Layout
-`src/hw` (display/touch, power/IMU/RTC, audio, SD) · `src/muse` (BLE pairing, Muse API, Noise link, credential store) · `src/net` (Wi-Fi, Muse session, TTS, meetings sync, portal) · `src/ui` (theme, manager, avatar, 4 screens) · `src/settings.*` (NVS) · `scripts/` (build patches).
+`src/hw` (display/touch, power/IMU/RTC, audio, SD) · `src/muse` (BLE pairing, Muse API, Noise link, credential store) · `src/net` (Wi-Fi, Muse session, TTS, meetings sync, portal) · `src/stt` (on-chip STT) · `lib/tinyasr` (Oído engine, GPL-3.0) · `src/ui` (theme, manager, avatar, 4 screens) · `src/settings.*` (NVS) · `scripts/` (build patches).
