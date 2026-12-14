@@ -30,7 +30,7 @@ static inline void ui_style_screen(lv_obj_t *o) {
   lv_obj_set_style_border_width(o, 0, 0);
   lv_obj_set_style_pad_all(o, 0, 0);
   lv_obj_set_style_text_color(o, COL_TEXT, 0);
-  lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLL_ELASTIC);
+  lv_obj_set_scroll_elastic(o, false);
 }
 
 static inline void ui_style_card(lv_obj_t *o) {
@@ -93,8 +93,8 @@ static inline lv_obj_t *ui_shape(lv_obj_t *parent, int w, int h, int radius, lv_
   lv_obj_set_style_radius(s, radius, 0);
   lv_obj_set_style_bg_color(s, c, 0);
   lv_obj_set_style_bg_opa(s, LV_OPA_COVER, 0);
-  lv_obj_remove_flag(s, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_remove_flag(s, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_clickable(s, false);
+  lv_obj_set_scrollable(s, false);
   return s;
 }
 

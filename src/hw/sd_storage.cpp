@@ -77,7 +77,8 @@ bool sd_format(String &err) {
   if (!work) { err = "out of memory"; return false; }
   Serial.printf("SD: formatting %llu MB...\n", SD_MMC.cardSize() / (1024 * 1024));
   uint32_t t0 = millis();
-  FRESULT r = f_mkfs("0:", FM_ANY, 0, work, work_len);
+  const MKFS_PARM opt = {FM_ANY, 0, 0, 0, 0};  // format type; FAT count, alignment, root entries, cluster size: defaults
+  FRESULT r = f_mkfs("0:", &opt, work, work_len);
   heap_caps_free(work);
   // Remount either way: the old volume state is no longer valid after f_mkfs.
   SD_MMC.end();

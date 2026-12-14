@@ -171,7 +171,7 @@ lv_obj_t *muse_avatar_create(lv_obj_t *parent, int w, int h) {
   e.eyeRx = e.eyeRxNext = x0 + s_eye_w + space;
   e.eyeLy = e.eyeLyNext = e.eyeRy = e.eyeRyNext = y0;
 
-  lv_obj_add_flag(s_img, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_clickable(s_img, true);
   lv_timer_create(tick, 10, nullptr);
   return s_img;
 }

@@ -22,5 +22,5 @@ void settings_load();
 void settings_save();
 bool wifi_creds_get(int idx, String &ssid, String &pass);     // saved (NVS) networks only
 bool wifi_creds_add(const String &ssid, const String &pass);  // replaces same SSID, else first free/oldest slot
-bool wifi_secret_creds(String &ssid, String &pass);           // fallback network compiled in from secrets.h
+bool wifi_secret_creds(int idx, String &ssid, String &pass);  // fallback networks compiled in from secrets.h (0, 1)
 void wifi_ap_creds(String &ssid, String &pass);               // setup AP name/password (secrets.h or defaults)

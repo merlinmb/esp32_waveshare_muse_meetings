@@ -2,7 +2,7 @@
 #include <SD_MMC.h>
 #include <Preferences.h>
 #include <esp_partition.h>
-#include <esp_spi_flash.h>
+#include <spi_flash_mmap.h>
 #include <esp_heap_caps.h>
 #include <esp_rom_crc.h>
 #include <esp_timer.h>
@@ -172,7 +172,7 @@ static bool install_model(const esp_partition_t *part, size_t &size) {
 
   const void *map;
   spi_flash_mmap_handle_t h;
-  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, SPI_FLASH_MMAP_DATA, &map, &h) != ESP_OK)
+  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, ESP_PARTITION_MMAP_DATA, &map, &h) != ESP_OK)
     return fail("could not map the model in flash");
   uint32_t check = esp_rom_crc32_le(0, (const uint8_t *)map, size);
   spi_flash_munmap(h);
@@ -294,7 +294,7 @@ static bool load() {
   if (!part) return fail("no 'oido' flash partition: flash this firmware over USB to update the partition table");
   size_t size = 0;
   if (!install_model(part, size)) return false;
-  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, SPI_FLASH_MMAP_DATA, &s_map, &s_map_h) != ESP_OK) {
+  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, ESP_PARTITION_MMAP_DATA, &s_map, &s_map_h) != ESP_OK) {
     s_map = nullptr;
     return fail("could not map the model in flash");
   }

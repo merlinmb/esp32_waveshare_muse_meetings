@@ -74,7 +74,8 @@ static bool try_connect(const String &ssid, const String &pass, uint32_t timeout
   return false;
 }
 
-// Order: network just picked on-screen, saved networks, then the secrets.h network as last resort.
+// Order: network just picked on-screen, saved networks, then the secrets.h networks (primary, then
+// failover such as a phone hotspot) as last resort.
 // A network is skipped only if the same SSID *and* password were already tried: a saved entry with a
 // mistyped password must not hide the correct one from secrets.h.
 static bool connect_any() {
@@ -91,8 +92,11 @@ static bool connect_any() {
     if (!wifi_creds_get(i, s, p)) continue;
     if (attempt(s, p, 10000)) return true;
   }
-  String s, p;
-  return wifi_secret_creds(s, p) && attempt(s, p, 12000);
+  for (int i = 0; i < 2; i++) {
+    String s, p;
+    if (wifi_secret_creds(i, s, p) && attempt(s, p, 12000)) return true;
+  }
+  return false;
 }
 
 static void start_ap() {

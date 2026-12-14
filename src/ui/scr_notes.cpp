@@ -66,7 +66,7 @@ static void refresh() {
     lv_obj_t *it = lv_obj_create(s_list);
     ui_style_card(it);
     lv_obj_set_size(it, lv_pct(100), ROW_H);
-    lv_obj_remove_flag(it, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(it, false);
     lv_obj_set_style_bg_opa(it, LV_OPA_70, LV_STATE_PRESSED);
     lv_obj_set_style_pad_hor(it, 16, 0);
     lv_obj_t *t = lv_label_create(it);
@@ -110,13 +110,13 @@ static void run_async(void (*fn)(String)) {
   }, "notes_job", 12288, j, 2, nullptr, CORE_NET);
 }
 
-static void close_modal() { lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN); }
+static void close_modal() { lv_obj_set_hidden(s_modal, true); }
 
 static void open_modal(const String &base) {
   s_sel = base;
   lv_label_set_text(s_modal_title, pretty_name(base).c_str());
   lv_label_set_text(s_modal_text, "");
-  lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_modal, false);
 }
 
 void scr_notes_build(lv_obj_t *page) {
@@ -149,8 +149,8 @@ void scr_notes_build(lv_obj_t *page) {
   lv_obj_set_style_pad_all(s_modal, 14, 0);
   lv_obj_set_flex_flow(s_modal, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_row(s_modal, 10, 0);
-  lv_obj_remove_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_scrollable(s_modal, false);
+  lv_obj_set_hidden(s_modal, true);
   s_modal_title = lv_label_create(s_modal);
   lv_obj_set_style_text_font(s_modal_title, &lv_font_montserrat_20, 0);
   lv_obj_set_style_text_color(s_modal_title, COL_MUSE, 0);
@@ -173,7 +173,7 @@ void scr_notes_build(lv_obj_t *page) {
   lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
   lv_obj_set_style_pad_row(grid, 10, 0);
   lv_obj_set_style_pad_column(grid, 10, 0);
-  lv_obj_remove_flag(grid, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(grid, false);
 
   modal_btn(grid, half, LV_SYMBOL_PLAY "  Play", COL_SPEAK, COL_BG, [](lv_event_t *) {
     if (audio_is_playing()) audio_stop_playback();
@@ -204,7 +204,7 @@ void scr_notes_build(lv_obj_t *page) {
 
   // Refresh while the page is visible
   lv_timer_create([](lv_timer_t *) {
-    if (ui_current_page() != 2 || !lv_obj_has_flag(s_modal, LV_OBJ_FLAG_HIDDEN)) return;
+    if (ui_current_page() != 2 || !lv_obj_is_hidden(s_modal)) return;
     lv_indev_t *in = lv_indev_get_next(nullptr);
     if (in && lv_indev_get_state(in) == LV_INDEV_STATE_PRESSED) return;  // don't rebuild under a finger
     if (sd_ready() != s_last_sd || millis() - s_last_refresh > 3000 || s_last_count == (size_t)-1) {

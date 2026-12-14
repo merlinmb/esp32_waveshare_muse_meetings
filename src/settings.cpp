@@ -94,12 +94,13 @@ void settings_save() {
 #define SECRET_AP_PASS ""
 #endif
 
-bool wifi_secret_creds(String &ssid, String &pass) {
-#ifdef DEFAULT_WIFI_SSID
-  ssid = DEFAULT_WIFI_SSID;
-  pass = DEFAULT_WIFI_PASS;
-#else
+bool wifi_secret_creds(int idx, String &ssid, String &pass) {
   ssid = ""; pass = "";
+#ifdef DEFAULT_WIFI_SSID
+  if (idx == 0) { ssid = DEFAULT_WIFI_SSID; pass = DEFAULT_WIFI_PASS; }
+#endif
+#ifdef SECRET_WIFI_SSID2
+  if (idx == 1) { ssid = SECRET_WIFI_SSID2; pass = SECRET_WIFI_PASS2; }
 #endif
   return !ssid.isEmpty();
 }

@@ -43,11 +43,11 @@ static const char *ERR_DECRYPT = "error_pairing_decrypt";
 static void sha256(const uint8_t *a, size_t an, const uint8_t *b, size_t bn, const uint8_t *c, size_t cn, uint8_t out[32]) {
   mbedtls_sha256_context x;
   mbedtls_sha256_init(&x);
-  mbedtls_sha256_starts_ret(&x, 0);
-  if (an) mbedtls_sha256_update_ret(&x, a, an);
-  if (bn) mbedtls_sha256_update_ret(&x, b, bn);
-  if (cn) mbedtls_sha256_update_ret(&x, c, cn);
-  mbedtls_sha256_finish_ret(&x, out);
+  mbedtls_sha256_starts(&x, 0);
+  if (an) mbedtls_sha256_update(&x, a, an);
+  if (bn) mbedtls_sha256_update(&x, b, bn);
+  if (cn) mbedtls_sha256_update(&x, c, cn);
+  mbedtls_sha256_finish(&x, out);
   mbedtls_sha256_free(&x);
 }
 
@@ -152,11 +152,11 @@ bool MusePairingSession::handleHello(JsonObjectConst msg, String &ready_json, St
     {
       mbedtls_sha256_context x;
       mbedtls_sha256_init(&x);
-      mbedtls_sha256_starts_ret(&x, 0);
-      mbedtls_sha256_update_ret(&x, (const uint8_t *)SESSION_ID_LABEL, strlen(SESSION_ID_LABEL));
-      mbedtls_sha256_update_ret(&x, th, 32);
-      mbedtls_sha256_update_ret(&x, ecdh, 32);
-      mbedtls_sha256_finish_ret(&x, sid);
+      mbedtls_sha256_starts(&x, 0);
+      mbedtls_sha256_update(&x, (const uint8_t *)SESSION_ID_LABEL, strlen(SESSION_ID_LABEL));
+      mbedtls_sha256_update(&x, th, 32);
+      mbedtls_sha256_update(&x, ecdh, 32);
+      mbedtls_sha256_finish(&x, sid);
       mbedtls_sha256_free(&x);
     }
     // the device decrypts with the mobile's transmit key and encrypts with its receive key

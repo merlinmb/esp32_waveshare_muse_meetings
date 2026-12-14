@@ -121,7 +121,7 @@ static lv_obj_t *touch_control(int16_t x, int16_t y) {
   if (!o) o = lv_indev_search_obj(lv_screen_active(), &p);
   for (; o; o = lv_obj_get_parent(o)) {
     if (lv_obj_get_event_count(o) > 0) return o;
-    if (!lv_obj_has_flag(o, LV_OBJ_FLAG_EVENT_BUBBLE)) return nullptr;
+    if (!lv_obj_is_event_bubble(o)) return nullptr;
   }
   return nullptr;
 }
@@ -205,10 +205,34 @@ void display_power(bool on) {
   }
 }
 
+// A USB/esptool reset restarts only the ESP32; a slave caught mid-read keeps holding SDA low.
+// Clock SCL until it lets go, then issue a STOP so the bus is idle before Wire takes it.
+static void i2c_bus_recover() {
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  if (digitalRead(I2C_SDA)) return;
+  Serial.println("I2C bus stuck (SDA low); recovering");
+  pinMode(I2C_SCL, OUTPUT_OPEN_DRAIN);
+  for (int i = 0; i < 9 && !digitalRead(I2C_SDA); i++) {
+    digitalWrite(I2C_SCL, LOW);  delayMicroseconds(5);
+    digitalWrite(I2C_SCL, HIGH); delayMicroseconds(5);
+  }
+  // STOP: SDA low -> high while SCL is high
+  pinMode(I2C_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(I2C_SCL, LOW);  delayMicroseconds(5);
+  digitalWrite(I2C_SDA, LOW);  delayMicroseconds(5);
+  digitalWrite(I2C_SCL, HIGH); delayMicroseconds(5);
+  digitalWrite(I2C_SDA, HIGH); delayMicroseconds(5);
+  pinMode(I2C_SDA, INPUT_PULLUP);
+  pinMode(I2C_SCL, INPUT_PULLUP);
+}
+
 bool display_touch_begin() {
   s_i2c_mx = xSemaphoreCreateRecursiveMutex();
+  i2c_bus_recover();
   Wire.begin(I2C_SDA, I2C_SCL, I2C_FREQ);
-  if (!i2c_probe(ADDR_TCA9554)) { Serial.println("TCA9554 missing"); return false; }
+  bool tca_ok = false;
+  for (int i = 0; i < 3 && !(tca_ok = i2c_probe(ADDR_TCA9554)); i++) delay(10);
+  if (!tca_ok) { Serial.println("TCA9554 missing"); return false; }
   tca_init();
 
   // Power + reset sequencing

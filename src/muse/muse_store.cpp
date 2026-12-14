@@ -1,6 +1,7 @@
 #include "muse_store.h"
 #include <Preferences.h>
 #include <esp_system.h>
+#include <esp_mac.h>
 #include "muse_util.h"
 #include "settings.h"
 

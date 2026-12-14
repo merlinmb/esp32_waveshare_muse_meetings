@@ -15,7 +15,7 @@
 #define ROW_CY (ROW_Y + REC_D / 2)
 
 static lv_obj_t *s_bars[VU_BARS], *s_time, *s_status, *s_pulse, *s_rec_btn, *s_ic_dot, *s_ic_sq;
-static lv_obj_t *s_pause_btn, *s_pause_a, *s_pause_b, *s_play_lbl, *s_flag_btn, *s_sync_sw;
+static lv_obj_t *s_pause_btn, *s_pause_a, *s_pause_b, *s_play_lbl, *s_flag_btn;
 static int s_mode = -1;        // 0 idle, 1 recording, 2 paused
 static bool s_sd_prev = false;
 static bool s_vu_flat = false;
@@ -33,11 +33,11 @@ static void set_vu_flat() {
 // Applies everything that depends only on the recorder mode / SD state.
 static void apply_mode(int mode, bool sd) {
   bool act = mode != 0;
-  lv_obj_set_flag(s_ic_dot, LV_OBJ_FLAG_HIDDEN, act);
-  lv_obj_set_flag(s_ic_sq, LV_OBJ_FLAG_HIDDEN, !act);
-  lv_obj_set_flag(s_pause_a, LV_OBJ_FLAG_HIDDEN, mode == 2);
-  lv_obj_set_flag(s_pause_b, LV_OBJ_FLAG_HIDDEN, mode == 2);
-  lv_obj_set_flag(s_play_lbl, LV_OBJ_FLAG_HIDDEN, mode != 2);
+  lv_obj_set_hidden(s_ic_dot, act);
+  lv_obj_set_hidden(s_ic_sq, !act);
+  lv_obj_set_hidden(s_pause_a, mode == 2);
+  lv_obj_set_hidden(s_pause_b, mode == 2);
+  lv_obj_set_hidden(s_play_lbl, mode != 2);
   lv_obj_set_style_opa(s_pause_btn, act ? LV_OPA_COVER : LV_OPA_40, 0);
   lv_obj_set_style_opa(s_flag_btn, act ? LV_OPA_COVER : LV_OPA_40, 0);
   lv_obj_set_style_opa(s_rec_btn, sd || act ? LV_OPA_COVER : LV_OPA_50, 0);
@@ -46,7 +46,7 @@ static void apply_mode(int mode, bool sd) {
   else if (mode == 2) { ui_set_text(s_status, "Paused"); lv_obj_set_style_text_color(s_status, COL_WARN, 0); }
   else if (!sd) { ui_set_text(s_status, "No SD card - insert one"); lv_obj_set_style_text_color(s_status, COL_WARN, 0); }
   else { ui_set_text(s_status, "Tap to start recording"); lv_obj_set_style_text_color(s_status, COL_DIM, 0); }
-  if (mode != 1) lv_obj_add_flag(s_pulse, LV_OBJ_FLAG_HIDDEN);
+  if (mode != 1) lv_obj_set_hidden(s_pulse, true);
 }
 
 static void tick(lv_timer_t *) {
@@ -74,7 +74,7 @@ static void tick(lv_timer_t *) {
     lv_obj_set_size(s_pulse, d, d);
     lv_obj_set_pos(s_pulse, LCD_W / 2 - d / 2, ROW_CY - d / 2);
     lv_obj_set_style_border_opa(s_pulse, (lv_opa_t)(200 * (1 - p)), 0);
-    lv_obj_remove_flag(s_pulse, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_pulse, false);
   } else if (!s_vu_flat) {
     set_vu_flat();
   }
@@ -122,7 +122,7 @@ void scr_recorder_build(lv_obj_t *page) {
   lv_obj_remove_style_all(vis);
   lv_obj_set_size(vis, UI_CONTENT_W, VU_H);
   lv_obj_set_pos(vis, UI_PAD, UI_CONTENT_Y + 6);
-  lv_obj_remove_flag(vis, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(vis, false);
   const int bw = 15, gap = (UI_CONTENT_W - VU_BARS * bw) / (VU_BARS - 1);
   for (int i = 0; i < VU_BARS; i++) {
     s_bars[i] = lv_obj_create(vis);
@@ -150,8 +150,8 @@ void scr_recorder_build(lv_obj_t *page) {
   lv_obj_set_style_radius(s_pulse, LV_RADIUS_CIRCLE, 0);
   lv_obj_set_style_border_width(s_pulse, 3, 0);
   lv_obj_set_style_border_color(s_pulse, COL_REC, 0);
-  lv_obj_add_flag(s_pulse, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_remove_flag(s_pulse, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_hidden(s_pulse, true);
+  lv_obj_set_clickable(s_pulse, false);
 
   // Centre: start / stop. Icon is drawn from shapes: white dot = record, white square = stop.
   s_rec_btn = round_btn(page, REC_D, COL_REC);
@@ -160,7 +160,7 @@ void scr_recorder_build(lv_obj_t *page) {
   lv_obj_center(s_ic_dot);
   s_ic_sq = ui_shape(s_rec_btn, 32, 32, 8, lv_color_white());
   lv_obj_center(s_ic_sq);
-  lv_obj_add_flag(s_ic_sq, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_ic_sq, true);
   lv_obj_add_event_cb(s_rec_btn, [](lv_event_t *) {
     if (!rec_active()) {
       if (!rec_start()) ui_toast(sd_ready() ? "Cannot start recording" : "No SD card - insert one");
@@ -181,7 +181,7 @@ void scr_recorder_build(lv_obj_t *page) {
   lv_label_set_text(s_play_lbl, LV_SYMBOL_PLAY);
   lv_obj_set_style_text_font(s_play_lbl, &lv_font_montserrat_28, 0);
   lv_obj_set_style_text_color(s_play_lbl, COL_TEXT, 0);
-  lv_obj_add_flag(s_play_lbl, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_play_lbl, true);
   lv_obj_add_event_cb(s_pause_btn, [](lv_event_t *) { if (rec_active()) rec_pause(!rec_paused()); }, LV_EVENT_CLICKED, nullptr);
   caption(page, "Pause", left_cx, side_y + SIDE_D + 4);
 
@@ -199,28 +199,6 @@ void scr_recorder_build(lv_obj_t *page) {
     rec_flag_moment();  // saved with the recording; sent to the meetings server after its upload
     ui_toast("Moment flagged");
   }, LV_EVENT_CLICKED, nullptr);
-
-  // Auto-sync row
-  lv_obj_t *sync_row = lv_obj_create(page);
-  ui_style_card(sync_row);
-  lv_obj_set_size(sync_row, UI_CONTENT_W, UI_BTN_H);
-  lv_obj_set_pos(sync_row, UI_PAD, UI_CONTENT_BOTTOM - UI_BTN_H);
-  lv_obj_remove_flag(sync_row, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_style_pad_hor(sync_row, 16, 0);
-  lv_obj_t *sl = lv_label_create(sync_row);
-  lv_label_set_text(sl, "Auto-sync to meetings");
-  lv_obj_set_style_text_font(sl, &lv_font_montserrat_16, 0);
-  lv_obj_align(sl, LV_ALIGN_LEFT_MID, 0, 0);
-  s_sync_sw = lv_switch_create(sync_row);
-  lv_obj_set_size(s_sync_sw, 60, 32);
-  lv_obj_align(s_sync_sw, LV_ALIGN_RIGHT_MID, 0, 0);
-  lv_obj_set_style_bg_color(s_sync_sw, COL_OK, LV_PART_INDICATOR | LV_STATE_CHECKED);
-  lv_obj_set_ext_click_area(s_sync_sw, 12);
-  if (g_cfg.auto_sync) lv_obj_add_state(s_sync_sw, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(s_sync_sw, [](lv_event_t *e) {
-    g_cfg.auto_sync = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-    settings_save();
-  }, LV_EVENT_VALUE_CHANGED, nullptr);
 
   lv_timer_create(tick, 50, nullptr);
 }
