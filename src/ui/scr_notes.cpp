@@ -203,7 +203,7 @@ void scr_notes_build(lv_obj_t *page) {
   lv_label_set_long_mode(s_modal_text, LV_LABEL_LONG_WRAP);
   lv_obj_set_style_text_font(s_modal_text, &lv_font_montserrat_14, 0);
 
-  const int inner_w = LCD_W - 24 - 28;
+  const int inner_w = LCD_W - 24 - 2 * 14 - 2 * 1;  // modal width - padding - border: two halves must fit in one row
   const int half = (inner_w - 10) / 2;
   lv_obj_t *grid = lv_obj_create(s_modal);
   lv_obj_remove_style_all(grid);
