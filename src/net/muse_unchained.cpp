@@ -37,7 +37,7 @@ static SemaphoreHandle_t status_mx() {
   return s_status_mx;
 }
 
-struct Job { int16_t *pcm; size_t n; String *text; };
+struct Job { int16_t *pcm; size_t n; String *text; String *file = nullptr; };  // file: a text attachment
 
 MuseState muse_state() { return power_is_napping() ? MuseState::Sleeping : s_state; }
 MuseAuth muse_auth() { return s_auth; }
@@ -113,10 +113,25 @@ void muse_ptt_end() {
   xQueueSend(s_q, &j, 0);
 }
 
-void muse_ask_text(const String &t) {
-  s_state = MuseState::Thinking;
-  Job j{nullptr, 0, new String(t)};
-  xQueueSend(s_q, &j, 0);
+static bool ask(String *text, String *file) {
+  if (s_state != MuseState::Idle && s_state != MuseState::Speaking) {  // a turn is already under way
+    delete text;
+    delete file;
+    return false;
+  }
+  muse_interrupt();
+  s_state = MuseState::Thinking;  // before queueing: the session task sets Idle once the turn is done
+  Job j{nullptr, 0, text, file};
+  if (xQueueSend(s_q, &j, 0) == pdTRUE) return true;
+  delete text;
+  delete file;
+  s_state = MuseState::Idle;
+  return false;
+}
+
+bool muse_ask_text(const String &t) { return ask(new String(t), nullptr); }
+bool muse_ask_with_text_file(const String &prompt, const String &content) {
+  return ask(new String(prompt), new String(content));
 }
 
 void muse_interrupt() { audio_stop_playback(); }
@@ -428,9 +443,11 @@ static int open_subscription(MuseLink &link, Turn &turn, int &status) {
 
 // retry_ok: the message never fully reached Muse (the link dropped mid-upload), so sending it again
 // on a fresh link cannot post it twice.
+// rejected: Muse answered the message with an error status (it saw the message and refused it).
 static bool chat_turn(MuseLink &link, const uint8_t *body, size_t len, String &reply, String &err_text,
-                      bool &retry_ok) {
+                      bool &retry_ok, bool *rejected = nullptr) {
   retry_ok = false;
+  if (rejected) *rejected = false;
   Turn turn;
   int status = 0;
   int sub = open_subscription(link, turn, status);
@@ -449,6 +466,7 @@ static bool chat_turn(MuseLink &link, const uint8_t *body, size_t len, String &r
     link.closeStream(sub);
     err_text = sent ? "Muse rejected the message (HTTP " + String(resp.status) + ")" : "Muse did not acknowledge the message";
     retry_ok = !sent && !link.lastBodySent() && !link.connected();
+    if (rejected) *rejected = sent;
     return false;
   }
   JsonDocument ack(psram_alloc());
@@ -525,6 +543,31 @@ static String build_text_body(const String &text) {
   return s;
 }
 
+// A prompt with a text attachment. The SDK documents file items only for audio/wav (and image items for pictures),
+// so text/plain may be refused: process() then sends the text inline instead.
+static String build_text_file_body(const String &prompt, const String &content) {
+  const String msg = prompt + "\n\n" + MUSE_VOICE_NOTE_INSTRUCTION;
+  std::vector<char> b64(b64_len(content.length()) + 1, 0);  // NUL-terminated
+  b64_encode_to((const uint8_t *)content.c_str(), content.length(), (uint8_t *)b64.data(), b64.size());
+  JsonDocument d;
+  d["message"] = msg;
+  d["output_modality"] = "text";
+  d["node_id"] = chat_node_id();
+  d["device"] = "mcu-wearable";
+  JsonArray items = d["items"].to<JsonArray>();
+  JsonObject t = items.add<JsonObject>();
+  t["type"] = "text";
+  t["text"] = msg;
+  JsonObject f = items.add<JsonObject>();
+  f["type"] = "file";
+  f["mime_type"] = "text/plain";
+  f["filename"] = "transcript.txt";
+  f["data_base64"] = (const char *)b64.data();
+  String s;
+  serializeJson(d, s);
+  return s;
+}
+
 static void deliver(const String &reply) {
   set_locked(s_reply, reply);
   s_state = MuseState::Speaking;
@@ -537,7 +580,7 @@ static void deliver(const String &reply) {
 static bool process(MuseLink &link, bool ready, Job &j, bool is_retry = false) {
   bool voice = j.pcm != nullptr;
   if (!ready || !link.connected()) {
-    if (!voice) delete j.text;
+    if (!voice) { delete j.text; delete j.file; }
     s_state = MuseState::Idle;
     MuseAuth a = s_auth;
     Serial.printf("[muse] chat turn refused: not connected (ready=%d, link=%d, auth=%d)\n", ready, link.connected(), (int)a);
@@ -554,6 +597,15 @@ static bool process(MuseLink &link, bool ready, Job &j, bool is_retry = false) {
     if (!body) { s_state = MuseState::Idle; err("Out of memory"); return false; }
     ok = chat_turn(link, body, len, reply, why, retry_ok);
     heap_caps_free(body);
+  } else if (j.file) {
+    String body = build_text_file_body(*j.text, *j.file);
+    bool rejected;
+    ok = chat_turn(link, (const uint8_t *)body.c_str(), body.length(), reply, why, retry_ok, &rejected);
+    if (!ok && rejected) {
+      Serial.printf("[muse] text attachment refused (%s): sending the text inline\n", why.c_str());
+      body = build_text_body(*j.text + "\n\n--- transcript.txt ---\n" + *j.file);
+      ok = chat_turn(link, (const uint8_t *)body.c_str(), body.length(), reply, why, retry_ok);
+    }
   } else {
     String body = build_text_body(*j.text);
     ok = chat_turn(link, (const uint8_t *)body.c_str(), body.length(), reply, why, retry_ok);
@@ -563,7 +615,7 @@ static bool process(MuseLink &link, bool ready, Job &j, bool is_retry = false) {
     set_locked(s_reply, "Connection dropped - trying again...");
     return true;
   }
-  if (!voice) delete j.text;
+  if (!voice) { delete j.text; delete j.file; }
   if (!ok) {
     set_locked(s_reply, "Sorry, I could not reach Muse.");
     s_state = MuseState::Idle;

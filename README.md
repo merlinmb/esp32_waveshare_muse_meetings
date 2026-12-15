@@ -101,12 +101,17 @@ Talk to Muse is transcribed on the device by the [Oído](https://github.com/loku
 - **Settings:** web portal → *On-chip speech-to-text*: the *On-Chip Speech-to-Text (Oído)* switch (on by default), the two model paths and a status line with the last transcript. With STT off or not ready, Talk to Muse sends the WAV as before.
 - **Memory:** the engine's streaming state and as many weights as fit go to PSRAM (about 25% of the weights; the rest are read from flash). Its GEMM work buffers (~27 KB) are lent internal RAM only for the duration of an utterance. The STT task has a 13 KB stack.
 - **Speed:** about 1.75× real time on this board (upstream measures 0.54 on a bare ESP-IDF build with all weights in PSRAM and a 64 KB data cache), so the text follows a 10 s utterance by roughly 8 s. While Muse is thinking the avatar stays still to leave the CPU and memory bus to the engine.
+- **Recordings to Muse:** the Library's *↑ Muse* runs a recording of up to 30 s through the same engine, read from the SD card as one utterance. Push-to-talk isn't transcribed meanwhile and sends the WAV instead. Meeting uploads keep running, so no internal RAM is lent. The Muse SDK only documents `audio/wav` file items and image items, so the `text/plain` attachment may be refused. If Muse rejects it, the transcript is sent again inline after the prompt, and the serial log shows `[muse] text attachment refused`.
 - **Licences:** the engine code is GPL-3.0 (`lib/tinyasr/LICENSE`); the model files are CC BY-NC-SA 4.0 with Lokutor's terms (non-commercial) and are not part of this repository.
 
 ## Usage
 - **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse or the speech model is still loading (*Loading speech model...*); `BOOT` then shows why. While you speak the recognised words appear as you go; Muse gets the text only after the whole utterance is transcribed. The button also shows what Muse is doing (*Talk to Muse*, *Release to send*, *Thinking...*, *Speaking*). Tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
 - **Record:** big red button starts/stops, left button pauses/resumes, right button flags a key moment. The level meter only moves while recording. On this page `BOOT` toggles recording.
-- **Recordings:** tap an item to play, upload, read the AI summary, or delete.
+- **Recordings:** each row shows the date, length and size, and whether it is synced. Synced recordings stay on the SD card until you delete them. Tap a row for its menu:
+  - **Play** plays it; tap again to stop. **Upload** queues it for the meetings server.
+  - **↑ Muse** (recordings shorter than 30 s) transcribes it on the device with Oído, then sends the transcript to Muse as `transcript.txt` with the prompt *Review, and action any items in the attached file*. The button shows progress while transcribing. Muse's reply appears and is spoken on the Muse screen. The button is greyed out while Muse isn't connected or the recording is 30 s or longer, and it needs on-chip speech-to-text to be on and ready.
+  - **AI Summary** fetches the note the meetings server wrote for an uploaded recording (`GET /api/notes/<id>`).
+  - **Delete** removes the recording and its sidecar. **Back** closes the menu.
 - **Settings:**
   - **Wi-Fi:** scan and join networks.
   - **Muse:** pair or unpair.
