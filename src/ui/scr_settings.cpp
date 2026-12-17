@@ -11,6 +11,7 @@
 #include "muse/muse_ble.h"
 #include "muse/muse_store.h"
 #include "settings.h"
+#include "hw/findmy_beacon.h"
 
 static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_kb_title, *s_ip, *s_wifi_stat, *s_sd_stat, *s_muse_stat, *s_scan_btn_lbl;
 static String s_pick_ssid;
@@ -80,6 +81,28 @@ static void slider_row(lv_obj_t *p, const char *name, int mn, int mx, int val, c
     c->cb(x);
   }, LV_EVENT_VALUE_CHANGED, ctx);
   lv_obj_add_event_cb(s, [](lv_event_t *) { settings_save(); }, LV_EVENT_RELEASED, nullptr);
+}
+
+// Card with a name and an on/off switch; cb gets the new state.
+static void switch_row(lv_obj_t *p, const char *name, bool on, void (*cb)(bool)) {
+  lv_obj_t *row = lv_obj_create(p);
+  ui_style_card(row);
+  lv_obj_set_size(row, lv_pct(100), UI_BTN_H);
+  lv_obj_set_scrollable(row, false);
+  lv_obj_set_style_pad_hor(row, 16, 0);
+  lv_obj_t *l = lv_label_create(row);
+  lv_label_set_text(l, name);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *sw = lv_switch_create(row);
+  lv_obj_set_size(sw, 60, 32);
+  lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(sw, COL_OK, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_ext_click_area(sw, 12);
+  if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, [](lv_event_t *e) {
+    ((void (*)(bool))lv_event_get_user_data(e))(lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED));
+  }, LV_EVENT_VALUE_CHANGED, (void *)cb);
 }
 
 static void fill_wifi(const std::vector<ScanItem> &items) {
@@ -212,11 +235,25 @@ void scr_settings_build(lv_obj_t *page) {
     ui_toast("Unpaired from Muse");
   }, LV_EVENT_CLICKED, nullptr);
 
+  section(c, "Find My");
+  switch_row(c, "Find My beacon", g_cfg.findmy_enabled, [](bool on) {
+    g_cfg.findmy_enabled = on;
+    settings_save();
+    findmy_apply();
+    if (on) ui_toast("Keys: " + g_cfg.findmy_keys_path + " on the SD card");
+  });
+
   section(c, "Display & Audio");
   slider_row(c, "Brightness", 10, 100, g_cfg.brightness, "%", [](int v) { g_cfg.brightness = v; display_set_brightness(v); });
   slider_row(c, "Speaker volume", 0, 100, g_cfg.speaker_vol, "%", [](int v) { g_cfg.speaker_vol = v; audio_set_volume(v); });
   slider_row(c, "Mic gain", 0, 10, g_cfg.mic_gain, "", [](int v) { g_cfg.mic_gain = v; audio_set_mic_gain(v); });
   slider_row(c, "Auto-nap (0 = never)", 0, 300, g_cfg.nap_timeout, " s", [](int v) { g_cfg.nap_timeout = v; });
+
+  switch_row(c, "Flip screen", g_cfg.flip_screen, [](bool on) {
+    g_cfg.flip_screen = on;
+    settings_save();
+    display_set_flip(on);
+  });
 
   section(c, "Storage");
   s_sd_stat = info_card(c);

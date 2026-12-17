@@ -12,6 +12,7 @@ static volatile bool s_ap = false;
 static volatile bool s_wake_pending = false;
 static String s_pref_ssid, s_pref_pass, s_ap_ssid;
 
+static volatile bool s_ble_burst = false;  // a Find My beacon burst runs: keep modem sleep on (coexistence)
 static volatile bool s_hold = false;       // a setup (BLE pairing) owns the radio: no background connects/scans
 static volatile bool s_busy = false;       // the manager task is inside a connect pass
 static volatile uint8_t s_last_reason = 0;  // last STA disconnect reason reported by the driver
@@ -133,7 +134,7 @@ static void wifi_task(void *) {
       // Modem sleep stalls sustained uploads (ACKs arrive while the radio sleeps; seen with mesh APs),
       // so keep the radio awake while online. Never while BLE runs: pairing holds the manager (s_hold)
       // and switches power save back on first, as Wi-Fi + Bluetooth coexistence requires.
-      if (WiFi.getSleep()) { WiFi.setSleep(false); Serial.println("WiFi: power save off"); }
+      if (!s_ble_burst && WiFi.getSleep()) { WiFi.setSleep(false); Serial.println("WiFi: power save off"); }
       backoff = 2000;
       continue;
     }
@@ -188,6 +189,13 @@ static void station_disconnect_and_wait() {
   uint32_t t0 = millis();
   while (WiFi.status() == WL_CONNECTED && millis() - t0 < 3000) vTaskDelay(pdMS_TO_TICKS(50));
   vTaskDelay(pdMS_TO_TICKS(200));  // let the driver settle into idle before the next connect
+}
+
+void wifi_ble_burst(bool on) {
+  s_ble_burst = on;
+  if (!on) return;          // the manager turns power save off again on its next pass
+  wait_manager_idle();      // it may be between checking the flag and switching power save off
+  WiFi.setSleep(true);
 }
 
 void wifi_setup_disconnect() {

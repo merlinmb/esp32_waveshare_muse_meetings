@@ -854,5 +854,7 @@ static void muse_task(void *) {
 void muse_begin() {
   status_mx();
   s_q = xQueueCreate(4, sizeof(Job));
-  xTaskCreatePinnedToCore(muse_task, "muse", 32768, nullptr, 3, nullptr, CORE_NET);
+  // PSRAM stack: 32 KB of contiguous internal RAM is often not there, and the create then fails. NVS goes
+  // through flash_safe() (muse_store).
+  xTaskCreatePinnedToCoreWithCaps(muse_task, "muse", 32768, nullptr, 3, nullptr, CORE_NET, MALLOC_CAP_SPIRAM);
 }

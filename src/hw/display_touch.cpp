@@ -1,5 +1,6 @@
 #include "display_touch.h"
 #include <Wire.h>
+#include <algorithm>
 #include <Arduino_GFX_Library.h>
 #include "settings.h"
 #include "audio_codec.h"
@@ -12,6 +13,7 @@ static Arduino_OLED *s_gfx;
 static uint8_t s_tca_out = 0xFF;
 static uint32_t s_last_touch = 0;
 static bool s_touch_v2 = false;
+static volatile bool s_flip = false;  // 180 degrees: LVGL draws as usual, flush and touch mirror both axes
 
 static SemaphoreHandle_t s_i2c_mx;
 
@@ -84,6 +86,7 @@ static bool touch_read(TouchSample &s) {
   s.y = s.raw_y;
   s.x = constrain(s.x, 0, LCD_W - 1);
   s.y = constrain(s.y, 0, LCD_H - 1);
+  if (s_flip) { s.x = LCD_W - 1 - s.x; s.y = LCD_H - 1 - s.y; }
   return true;
 }
 
@@ -184,7 +187,14 @@ static void touch_cb(lv_indev_t *, lv_indev_data_t *d) {
 
 static void flush_cb(lv_display_t *disp, const lv_area_t *a, uint8_t *px) {
   uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
-  s_gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)px, w, h);
+  if (s_flip) {
+    // A 180-degree turn of a row-major block is its pixels in reverse order, drawn at the mirrored area.
+    // LCD_W and LCD_H are even, so the panel's even-start / odd-end alignment survives the mirroring.
+    std::reverse((uint16_t *)px, (uint16_t *)px + w * h);
+    s_gfx->draw16bitRGBBitmap(LCD_W - 1 - a->x2, LCD_H - 1 - a->y2, (uint16_t *)px, w, h);
+  } else {
+    s_gfx->draw16bitRGBBitmap(a->x1, a->y1, (uint16_t *)px, w, h);
+  }
   lv_display_flush_ready(disp);
 }
 
@@ -193,6 +203,15 @@ uint32_t display_last_touch_ms() { return s_last_touch; }
 void display_set_brightness(uint8_t pct) {
   pct = constrain(pct, 10, 100);
   s_gfx->setBrightness(map(pct, 0, 100, 0, 255));  // MIPI DCS 0x51
+}
+
+void display_set_flip(bool flip) {
+  if (flip == s_flip) return;
+  xSemaphoreTakeRecursive(g_lvgl_mutex, portMAX_DELAY);
+  s_flip = flip;
+  lv_obj_invalidate(lv_screen_active());
+  lv_obj_invalidate(lv_layer_top());
+  xSemaphoreGiveRecursive(g_lvgl_mutex);
 }
 
 void display_power(bool on) {
@@ -256,6 +275,7 @@ bool display_touch_begin() {
     s_gfx = new Arduino_SH8601(s_bus, GFX_NOT_DEFINED, 0, LCD_W, LCD_H);
   if (!s_gfx->begin(40000000)) { Serial.println("gfx begin failed"); return false; }
   s_gfx->fillScreen(0x0000);
+  s_flip = g_cfg.flip_screen;
   display_set_brightness(g_cfg.brightness);
 
   lv_init();

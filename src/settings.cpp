@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "hw/flash_safe.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif
@@ -48,35 +49,43 @@ void settings_load() {
   g_cfg.nap_timeout = p.getUShort("nap_timeout", 60);
   g_cfg.auto_sync = p.getBool("auto_sync", true);
   g_cfg.touch_sound = p.getBool("touch_sound", true);
+  g_cfg.flip_screen = p.getBool("flip_screen", false);
   g_cfg.oido_stt_enabled = p.getBool("oido_en", true);  // NVS keys are at most 15 characters
   g_cfg.oido_tnm_path = pstr(p, "oido_tnm", "/models/oido_v2b.tnm");
   g_cfg.oido_tlm_path = pstr(p, "oido_tlm", "/models/oido_v2.tlm");
+  g_cfg.findmy_enabled = p.getBool("findmy_en", false);
+  g_cfg.findmy_keys_path = pstr(p, "findmy_keys", "/haystack/keyfile");
   p.end();
 }
 
 void settings_save() {
-  Preferences p;
-  p.begin("muse_auth", false);
-  if (g_cfg.muse_sdk_token != MUSE_GADGET_TOKEN) p.putString("sdk_token", g_cfg.muse_sdk_token);
-  p.end();
-  p.begin("cfg", false);
-  p.putString("tts_url", g_cfg.tts_url);
-  p.putString("tts_key", g_cfg.tts_key);
-  p.putString("tts_model", g_cfg.tts_model);
-  p.putString("tts_voice", g_cfg.tts_voice);
-  p.putBool("tts_enabled", g_cfg.tts_enabled);
-  p.putString("meetings_url", g_cfg.meetings_url);
-  p.putString("meetings_key", g_cfg.meetings_key);
-  p.putUChar("brightness", g_cfg.brightness);
-  p.putUChar("mic_gain", g_cfg.mic_gain);
-  p.putUChar("speaker_vol", g_cfg.speaker_vol);
-  p.putUShort("nap_timeout", g_cfg.nap_timeout);
-  p.putBool("auto_sync", g_cfg.auto_sync);
-  p.putBool("touch_sound", g_cfg.touch_sound);
-  p.putBool("oido_en", g_cfg.oido_stt_enabled);
-  p.putString("oido_tnm", g_cfg.oido_tnm_path);
-  p.putString("oido_tlm", g_cfg.oido_tlm_path);
-  p.end();
+  flash_safe([&] {
+    Preferences p;
+    p.begin("muse_auth", false);
+    if (g_cfg.muse_sdk_token != MUSE_GADGET_TOKEN) p.putString("sdk_token", g_cfg.muse_sdk_token);
+    p.end();
+    p.begin("cfg", false);
+    p.putString("tts_url", g_cfg.tts_url);
+    p.putString("tts_key", g_cfg.tts_key);
+    p.putString("tts_model", g_cfg.tts_model);
+    p.putString("tts_voice", g_cfg.tts_voice);
+    p.putBool("tts_enabled", g_cfg.tts_enabled);
+    p.putString("meetings_url", g_cfg.meetings_url);
+    p.putString("meetings_key", g_cfg.meetings_key);
+    p.putUChar("brightness", g_cfg.brightness);
+    p.putUChar("mic_gain", g_cfg.mic_gain);
+    p.putUChar("speaker_vol", g_cfg.speaker_vol);
+    p.putUShort("nap_timeout", g_cfg.nap_timeout);
+    p.putBool("auto_sync", g_cfg.auto_sync);
+    p.putBool("touch_sound", g_cfg.touch_sound);
+    p.putBool("flip_screen", g_cfg.flip_screen);
+    p.putBool("oido_en", g_cfg.oido_stt_enabled);
+    p.putString("oido_tnm", g_cfg.oido_tnm_path);
+    p.putString("oido_tlm", g_cfg.oido_tlm_path);
+    p.putBool("findmy_en", g_cfg.findmy_enabled);
+    p.putString("findmy_keys", g_cfg.findmy_keys_path);
+    p.end();
+  });
 }
 
 // Compile-time defaults from secrets.h (SECRET_WIFI_* or the older WIFI_SSID / WIFI_PASS names).
@@ -111,27 +120,31 @@ void wifi_ap_creds(String &ssid, String &pass) {
 }
 
 bool wifi_creds_get(int idx, String &ssid, String &pass) {
-  Preferences p;
-  p.begin("wifi", false);
-  ssid = pstr(p, ("s" + String(idx)).c_str(), "");
-  pass = pstr(p, ("p" + String(idx)).c_str(), "");
-  p.end();
+  flash_safe([&] {
+    Preferences p;
+    p.begin("wifi", false);
+    ssid = pstr(p, ("s" + String(idx)).c_str(), "");
+    pass = pstr(p, ("p" + String(idx)).c_str(), "");
+    p.end();
+  });
   return !ssid.isEmpty();
 }
 
 bool wifi_creds_add(const String &ssid, const String &pass) {
-  Preferences p;
-  p.begin("wifi", false);
-  int slot = -1;
-  for (int i = 0; i < MAX_WIFI; i++) {
-    String s = pstr(p, ("s" + String(i)).c_str(), "");
-    if (s == ssid) { slot = i; break; }
-    if (s.isEmpty() && slot < 0) slot = i;
-  }
-  if (slot < 0) slot = p.getUChar("next", 0) % MAX_WIFI;  // round-robin replace
-  p.putUChar("next", (slot + 1) % MAX_WIFI);
-  p.putString(("s" + String(slot)).c_str(), ssid);
-  p.putString(("p" + String(slot)).c_str(), pass);
-  p.end();
+  flash_safe([&] {
+    Preferences p;
+    p.begin("wifi", false);
+    int slot = -1;
+    for (int i = 0; i < MAX_WIFI; i++) {
+      String s = pstr(p, ("s" + String(i)).c_str(), "");
+      if (s == ssid) { slot = i; break; }
+      if (s.isEmpty() && slot < 0) slot = i;
+    }
+    if (slot < 0) slot = p.getUChar("next", 0) % MAX_WIFI;  // round-robin replace
+    p.putUChar("next", (slot + 1) % MAX_WIFI);
+    p.putString(("s" + String(slot)).c_str(), ssid);
+    p.putString(("p" + String(slot)).c_str(), pass);
+    p.end();
+  });
   return true;
 }

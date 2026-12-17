@@ -564,14 +564,20 @@ static void stt_task(void *) {
       }
     }
     if (!want) { unload(); continue; }
-    // BLE pairing needs the internal RAM the engine holds (the BT controller's init aborts without it): step aside
-    // until the setup window closes, then load again. An utterance in progress finishes first.
+    // BLE pairing needs the internal RAM the engine and this task's stack hold (the BT controller's init aborts
+    // without it): unload and exit; the pairing task calls oido_stt_apply() when it ends. An utterance in progress
+    // finishes first. Deciding under s_mux pairs with apply(): the pairing task clears muse_pair_active() before
+    // calling it, so either this task stays, or apply() sees s_running false and starts a new one.
     if (muse_pair_active() && !s_listening) {
-      if (s_engine_up) {
-        unload();
+      if (s_engine_up) unload();
+      portENTER_CRITICAL(&s_mux);
+      bool leave = muse_pair_active();
+      if (leave) s_running = false;
+      portEXIT_CRITICAL(&s_mux);
+      if (leave) {
         set_status("Paused while Bluetooth pairing runs");
+        vTaskDelete(nullptr);
       }
-      vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
     if (!s_m) {

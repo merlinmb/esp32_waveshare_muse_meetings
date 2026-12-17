@@ -16,5 +16,6 @@ void tca_set(uint8_t pin, bool level);   // TCA9554 output helper
 bool display_touch_begin();              // probes V1/V2, powers panel, inits LVGL
 void display_set_brightness(uint8_t pct);  // 10..100 via MIPI DCS 0x51
 void display_power(bool on);
+void display_set_flip(bool flip);       // turn the picture (and touch) 180 degrees; redraws the screen
 uint32_t display_last_touch_ms();
 void lvgl_task(void *);                  // pinned to Core 1

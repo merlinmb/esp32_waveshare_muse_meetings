@@ -1,4 +1,6 @@
 #include "power_imu.h"
+#include "findmy_beacon.h"
+#include "flash_safe.h"
 #include <Wire.h>
 #include <XPowersLib.h>
 #include <esp_sleep.h>
@@ -98,6 +100,8 @@ static void enter_nap() {
   // The side power button sits on the PMU, not on a GPIO, so its press is polled over I2C on each timer wake.
   esp_sleep_enable_timer_wakeup(500 * 1000);  // the PMU latches the press, so slower polling only delays the wake
   if (s_pmu_ok) { i2c_lock(); pmu.clearIrqStatus(); i2c_unlock(); }
+  findmy_quiesce();  // a Find My burst must not straddle a light sleep
+  uint32_t sleeps = 0;
   for (;;) {
     esp_light_sleep_start();
     uint32_t cause = esp_sleep_get_wakeup_cause();
@@ -112,6 +116,7 @@ static void enter_nap() {
       if (longPress) power_shutdown();
       if (shortPress || vbus) break;
     }
+    if (++sleeps % 120 == 0) findmy_nap_burst();  // 120 x 500 ms: the beacon's once-a-minute burst
   }
 }
 
@@ -237,11 +242,14 @@ static String fmt(const char *f) {
 String rtc_stamp() {
   String s = fmt("%Y%m%d_%H%M%S");
   if (s.length()) return s;
-  Preferences p;
-  p.begin("rec", false);
-  uint32_t n = p.getUInt("seq", 0) + 1;
-  p.putUInt("seq", n);
-  p.end();
+  uint32_t n = 0;
+  flash_safe([&] {
+    Preferences p;
+    p.begin("rec", false);
+    n = p.getUInt("seq", 0) + 1;
+    p.putUInt("seq", n);
+    p.end();
+  });
   char b[24];
   snprintf(b, sizeof b, "unsynced_%05u", (unsigned)n);
   return b;
