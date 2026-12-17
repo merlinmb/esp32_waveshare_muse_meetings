@@ -57,20 +57,38 @@ static const char *status_name(wl_status_t s) {
   }
 }
 
+// WiFi.disconnect() only asks the driver to leave; begin() issued before that completes can be refused
+// (esp_wifi_connect fails while the old link is closing) and status() can still report the old link.
+// It also aborts a connect still in flight: after a timed-out attempt the driver (auto-reconnect) keeps
+// trying the previous network, and the next begin() is refused with "sta is connecting".
+static void station_disconnect_and_wait() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  uint32_t t0 = millis();
+  while (WiFi.status() == WL_CONNECTED && millis() - t0 < 3000) vTaskDelay(pdMS_TO_TICKS(50));
+  vTaskDelay(pdMS_TO_TICKS(200));  // let the driver settle into idle before the next connect
+}
+
 static bool try_connect(const String &ssid, const String &pass, uint32_t timeout_ms) {
   if (s_hold) return false;
   Serial.printf("WiFi: connecting to '%s'\n", ssid.c_str());
-  WiFi.begin(ssid.c_str(), pass.c_str());
+  station_disconnect_and_wait();  // stop the previous attempt, or the driver refuses this one
+  if (s_hold) return false;
+  s_last_reason = 0;
+  if (WiFi.begin(ssid.c_str(), pass.c_str()) == WL_CONNECT_FAILED) {
+    Serial.printf("WiFi: '%s' refused by the driver (radio busy)\n", ssid.c_str());
+    return false;
+  }
   uint32_t t0 = millis();
   wl_status_t st = WL_IDLE_STATUS;
   while (millis() - t0 < timeout_ms) {
     if (s_hold) return false;  // a setup needs the radio
     st = WiFi.status();
-    if (st == WL_CONNECTED) return true;
+    if (st == WL_CONNECTED) { WiFi.setAutoReconnect(true); return true; }
     if (st == WL_CONNECT_FAILED) break;  // wrong password: no point waiting for the timeout
     vTaskDelay(pdMS_TO_TICKS(100));
   }
-  Serial.printf("WiFi: '%s' failed: %s\n", ssid.c_str(), status_name(st));
+  Serial.printf("WiFi: '%s' failed: %s (driver reason %u)\n", ssid.c_str(), status_name(st), s_last_reason);
   return false;
 }
 
@@ -174,16 +192,6 @@ void wifi_setup_hold(bool hold) {
 
 static void wait_manager_idle() {
   for (int i = 0; i < 100 && s_busy; i++) vTaskDelay(pdMS_TO_TICKS(100));
-}
-
-// WiFi.disconnect() only asks the driver to leave; begin() issued before that completes can be refused
-// (esp_wifi_connect fails while the old link is closing) and status() can still report the old link.
-static void station_disconnect_and_wait() {
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect();
-  uint32_t t0 = millis();
-  while (WiFi.status() == WL_CONNECTED && millis() - t0 < 3000) vTaskDelay(pdMS_TO_TICKS(50));
-  vTaskDelay(pdMS_TO_TICKS(200));  // let the driver settle into idle before the next connect
 }
 
 void wifi_setup_disconnect() {
