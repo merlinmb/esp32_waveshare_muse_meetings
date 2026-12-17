@@ -2,7 +2,7 @@
 #include <SD_MMC.h>
 #include <Preferences.h>
 #include <esp_partition.h>
-#include <esp_spi_flash.h>
+#include <spi_flash_mmap.h>
 #include <esp_heap_caps.h>
 #include <esp_rom_crc.h>
 #include <esp_timer.h>
@@ -55,6 +55,13 @@ static bool s_work_lent = false;
 static volatile size_t s_final_n = SIZE_MAX;
 static void (*s_partial_cb)(const String &) = nullptr;
 static void (*s_done_cb)(const String &) = nullptr;
+
+// recording file job (s_file_busy, s_file_path and s_file_done are claimed under s_mux; the rest is STT task only)
+static volatile bool s_file_busy = false;  // from oido_stt_file_start() until its done callback is called
+static volatile int s_file_pct = 0;
+static char s_file_path[96];
+static void (*s_file_done)(bool, const String &) = nullptr;
+static void file_end(bool ok);
 
 static void set_str(String &dst, const String &v) {
   xSemaphoreTake(s_mx, portMAX_DELAY);
@@ -172,7 +179,7 @@ static bool install_model(const esp_partition_t *part, size_t &size) {
 
   const void *map;
   spi_flash_mmap_handle_t h;
-  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, SPI_FLASH_MMAP_DATA, &map, &h) != ESP_OK)
+  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, ESP_PARTITION_MMAP_DATA, &map, &h) != ESP_OK)
     return fail("could not map the model in flash");
   uint32_t check = esp_rom_crc32_le(0, (const uint8_t *)map, size);
   spi_flash_munmap(h);
@@ -264,6 +271,7 @@ static void unload() {
   s_gen++;
   portEXIT_CRITICAL(&s_mux);
   if (done) done("");  // a release that was waiting for its text
+  if (s_file_busy) file_end(false);
 
   if (s_st) { work_return(); tasr_nemo_stream_free(s_st); }
   if (s_dec) tasr_decoder_free(s_dec);
@@ -294,7 +302,7 @@ static bool load() {
   if (!part) return fail("no 'oido' flash partition: flash this firmware over USB to update the partition table");
   size_t size = 0;
   if (!install_model(part, size)) return false;
-  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, SPI_FLASH_MMAP_DATA, &s_map, &s_map_h) != ESP_OK) {
+  if (esp_partition_mmap(part, 0, (size + 0xFFFF) & ~0xFFFFu, ESP_PARTITION_MMAP_DATA, &s_map, &s_map_h) != ESP_OK) {
     s_map = nullptr;
     return fail("could not map the model in flash");
   }
@@ -332,7 +340,7 @@ static bool load() {
 bool oido_stt_listen_start(void (*partial)(const String &)) {
   bool ok;
   portENTER_CRITICAL(&s_mux);
-  ok = s_ready;
+  ok = s_ready && !s_file_busy;
   if (ok) {
     s_partial_cb = partial;
     s_done_cb = nullptr;
@@ -440,6 +448,94 @@ static bool serve() {
   return false;
 }
 
+// ---- recording file --------------------------------------------------------------------------------------------
+// A short recording (up to FILE_MAX_SAMPLES, the length of a push-to-talk) is one stream, like an utterance. Internal
+// RAM is not lent here (work_lend): uploads keep running while a recording is transcribed.
+#define FILE_MAX_SAMPLES (REC_SAMPLE_RATE * 30)
+
+static File s_file;
+static int16_t *s_file_pcm;                  // FEED_BLOCK samples read from the file
+static size_t s_file_total, s_file_pos;
+static int64_t s_file_busy_us;
+
+bool oido_stt_file_start(const String &wav_path, void (*done)(bool, const String &)) {
+  if (wav_path.length() >= sizeof(s_file_path)) return false;
+  bool ok;
+  portENTER_CRITICAL(&s_mux);
+  ok = s_ready && !s_listening && !s_file_busy;
+  if (ok) {
+    strcpy(s_file_path, wav_path.c_str());
+    s_file_done = done;
+    s_file_pct = 0;
+    s_file_busy = true;
+  }
+  portEXIT_CRITICAL(&s_mux);
+  return ok;
+}
+
+int oido_stt_file_progress() { return s_file_busy ? s_file_pct : -1; }
+
+static void file_end(bool ok) {
+  String text;
+  if (ok) {
+    const int64_t t0 = esp_timer_get_time();
+    tasr_nemo_stream_finish(s_st, s_text, TEXT_MAX);
+    s_file_busy_us += esp_timer_get_time() - t0;
+    text = s_text;
+    text.trim();
+  }
+  if (s_file) s_file.close();
+  heap_caps_free(s_file_pcm);
+  s_file_pcm = nullptr;
+  if (s_st) tasr_nemo_stream_reset(s_st);
+  void (*done)(bool, const String &);
+  portENTER_CRITICAL(&s_mux);
+  done = s_file_done;
+  s_file_done = nullptr;
+  s_file_busy = false;
+  portEXIT_CRITICAL(&s_mux);
+  const float secs = s_file_pos / (float)REC_SAMPLE_RATE;
+  Serial.printf("[stt] recording %s: %.1f s of audio, %.1f s of compute (RTF %.2f): \"%s\"\n",
+                ok ? "transcribed" : "stopped", secs, s_file_busy_us / 1e6, s_file_busy_us / 1e6 / std::max(secs, 0.1f),
+                text.c_str());
+  if (done) done(ok, text);
+}
+
+// One step of the recording file job; returns true while there is more to do.
+static bool serve_file() {
+  if (!s_file_busy) return false;
+  if (!s_file) {  // first step: open the file and check it is this firmware's 16 kHz mono 16-bit WAV
+    uint8_t h[44];
+    s_file_pos = 0;
+    s_file_busy_us = 0;
+    tasr_nemo_stream_reset(s_st);
+    s_file = sd_ready() ? SD_MMC.open(s_file_path, FILE_READ) : File();
+    s_file_pcm = (int16_t *)heap_caps_malloc(FEED_BLOCK * 2, MALLOC_CAP_SPIRAM);
+    if (!s_file || !s_file_pcm || !read_full(s_file, h, sizeof h) || memcmp(h, "RIFF", 4) || memcmp(h + 36, "data", 4) ||
+        *(uint16_t *)(h + 22) != 1 || *(uint32_t *)(h + 24) != REC_SAMPLE_RATE || *(uint16_t *)(h + 34) != 16) {
+      Serial.printf("[stt] cannot transcribe %s: missing, or not a 16 kHz mono WAV\n", s_file_path);
+      file_end(false);
+      return false;
+    }
+    s_file_total = (s_file.size() - sizeof h) / 2;  // the file size, not the header: a cut-off recording has a 0 length
+    if (s_file_total > FILE_MAX_SAMPLES) {
+      Serial.printf("[stt] cannot transcribe %s: longer than 30 s\n", s_file_path);
+      file_end(false);
+      return false;
+    }
+  }
+  const size_t k = std::min<size_t>(FEED_BLOCK, s_file_total - s_file_pos);
+  if (k && !read_full(s_file, (uint8_t *)s_file_pcm, k * 2)) { file_end(false); return false; }
+  const int64_t t0 = esp_timer_get_time();
+  tasr_nemo_stream_feed(s_st, s_file_pcm, (int)k);
+  s_file_busy_us += esp_timer_get_time() - t0;
+  s_file_pos += k;
+  s_file_pct = (int)(s_file_pos * 100 / std::max<size_t>(1, s_file_total));
+  if (s_file_pos < s_file_total) return true;
+  file_end(true);
+  return false;
+}
+
 // ---- task ------------------------------------------------------------------------------------------------------
 
 // Runs only while STT is enabled (its 13 KB stack is internal RAM: this IDF build cannot put task stacks in PSRAM).
@@ -468,14 +564,20 @@ static void stt_task(void *) {
       }
     }
     if (!want) { unload(); continue; }
-    // BLE pairing needs the internal RAM the engine holds (the BT controller's init aborts without it): step aside
-    // until the setup window closes, then load again. An utterance in progress finishes first.
+    // BLE pairing needs the internal RAM the engine and this task's stack hold (the BT controller's init aborts
+    // without it): unload and exit; the pairing task calls oido_stt_apply() when it ends. An utterance in progress
+    // finishes first. Deciding under s_mux pairs with apply(): the pairing task clears muse_pair_active() before
+    // calling it, so either this task stays, or apply() sees s_running false and starts a new one.
     if (muse_pair_active() && !s_listening) {
-      if (s_engine_up) {
-        unload();
+      if (s_engine_up) unload();
+      portENTER_CRITICAL(&s_mux);
+      bool leave = muse_pair_active();
+      if (leave) s_running = false;
+      portEXIT_CRITICAL(&s_mux);
+      if (leave) {
         set_status("Paused while Bluetooth pairing runs");
+        vTaskDelete(nullptr);
       }
-      vTaskDelay(pdMS_TO_TICKS(250));
       continue;
     }
     if (!s_m) {
@@ -485,7 +587,7 @@ static void stt_task(void *) {
       }
       continue;
     }
-    bool more = serve();
+    bool more = serve() || serve_file();  // never both: each refuses to start while the other runs
     vTaskDelay(more ? 1 : pdMS_TO_TICKS(s_listening ? 10 : 100));  // never busy: even a 1-tick wait lets IDLE1 run
   }
 }

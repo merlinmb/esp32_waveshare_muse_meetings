@@ -7,17 +7,19 @@
 #include "hw/audio_codec.h"
 #include "stt/oido_stt.h"
 
-static lv_obj_t *s_state_lbl, *s_reply, *s_ptt, *s_ptt_lbl;
+static lv_obj_t *s_reply, *s_ptt, *s_ptt_lbl;
 static bool s_boot_prev = false;
 static int s_rub_accum = 0;
 
-static const char *state_name(MuseState s) {
+// The push-to-talk button doubles as the status bar: its label shows what Muse is doing
+static const char *ptt_text(MuseState s, bool stt_loading) {
+  if (stt_loading && s != MuseState::Listening) return "Loading speech model...";
   switch (s) {
-    case MuseState::Listening: return "Listening...";
+    case MuseState::Listening: return "Release to send";
     case MuseState::Thinking: return "Thinking...";
     case MuseState::Speaking: return "Speaking";
     case MuseState::Sleeping: return "Zzz";
-    default: return "Ready";
+    default: return "Talk to Muse";
   }
 }
 
@@ -50,17 +52,15 @@ static void tick(lv_timer_t *) {
     last_st = st;
     last_on = on;
     last_stt = stt_loading;
-    ui_set_text(s_state_lbl, state_name(st));
-    lv_obj_set_style_text_color(s_state_lbl,
-      st == MuseState::Speaking ? COL_SPEAK : st == MuseState::Listening ? COL_MUSE : COL_DIM, 0);
     // Not connected, or the speech model still loading: grey the button out and stop it taking presses (unless a
     // capture is already running)
     bool enabled = (on && !stt_loading) || st == MuseState::Listening;
     if (enabled) lv_obj_remove_state(s_ptt, LV_STATE_DISABLED);
     else lv_obj_add_state(s_ptt, LV_STATE_DISABLED);
-    lv_obj_set_style_bg_color(s_ptt, !enabled ? COL_CARD2 : st == MuseState::Listening ? COL_REC : COL_MUSE, 0);
+    lv_obj_set_style_bg_color(s_ptt, !enabled ? COL_CARD2 : st == MuseState::Listening ? COL_REC
+                                     : st == MuseState::Speaking ? COL_SPEAK : COL_MUSE, 0);
     lv_obj_set_style_text_color(s_ptt_lbl, enabled ? COL_BG : COL_DIM, 0);
-    ui_set_text(s_ptt_lbl, st == MuseState::Listening ? "Release to send" : stt_loading ? "Loading speech model..." : "Talk to Muse");
+    ui_set_text(s_ptt_lbl, ptt_text(st, stt_loading));
   }
 
   static String last;
@@ -84,16 +84,11 @@ void scr_muse_build(lv_obj_t *page) {
   lv_obj_set_pos(av, 0, UI_CONTENT_Y);
   lv_obj_add_event_cb(av, avatar_event, LV_EVENT_ALL, nullptr);
 
-  s_state_lbl = lv_label_create(page);
-  lv_obj_set_style_text_font(s_state_lbl, &lv_font_montserrat_20, 0);
-  lv_label_set_text(s_state_lbl, state_name(MuseState::Idle));
-  lv_obj_set_style_text_color(s_state_lbl, COL_DIM, 0);
-  lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, UI_CONTENT_Y + av_h + 4);
-
-  const int card_y = UI_CONTENT_Y + av_h + 34;
+  const int card_y = UI_CONTENT_Y + av_h + 4;
   const int ptt_h = 58;
   lv_obj_t *card = lv_obj_create(page);
   ui_style_card(card);
+  lv_obj_set_style_bg_color(card, COL_BG, 0);
   lv_obj_set_size(card, UI_CONTENT_W, UI_CONTENT_BOTTOM - ptt_h - 8 - card_y);
   lv_obj_set_pos(card, UI_PAD, card_y);
   lv_obj_set_style_pad_all(card, 10, 0);
@@ -102,7 +97,7 @@ void scr_muse_build(lv_obj_t *page) {
   lv_obj_set_width(s_reply, lv_pct(100));
   lv_label_set_long_mode(s_reply, LV_LABEL_LONG_WRAP);
   lv_obj_set_style_text_font(s_reply, &lv_font_montserrat_16, 0);
-  lv_label_set_text(s_reply, "Hold the button and speak to Muse.");
+  lv_label_set_text(s_reply, "");
 
   s_ptt = ui_btn(page, UI_CONTENT_W, ptt_h, COL_MUSE, "Talk to Muse", COL_BG, &lv_font_montserrat_20);
   s_ptt_lbl = lv_obj_get_child(s_ptt, 0);

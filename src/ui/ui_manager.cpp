@@ -33,7 +33,7 @@ void ui_toast(const String &msg, uint32_t ms) {
   Serial.printf("[ui] toast: %s\n", msg.c_str());
   if (!ui_lock(500)) return;
   lv_label_set_text(s_toast_lbl, msg.c_str());
-  lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_toast, false);
   lv_timer_reset(s_toast_timer);
   lv_timer_set_period(s_toast_timer, ms);
   lv_timer_resume(s_toast_timer);
@@ -69,7 +69,7 @@ static void build_status_bar() {
   lv_obj_set_size(s_bar, LCD_W, UI_STATUS_H);
   lv_obj_set_style_bg_color(s_bar, COL_BG, 0);
   lv_obj_set_style_bg_opa(s_bar, LV_OPA_COVER, 0);
-  lv_obj_remove_flag(s_bar, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_clickable(s_bar, false);
   lv_obj_set_style_text_font(s_bar, &lv_font_montserrat_16, 0);
   lv_obj_set_style_text_color(s_bar, COL_TEXT, 0);
 
@@ -114,7 +114,7 @@ static void build_nav() {
   lv_obj_set_style_bg_opa(nav, LV_OPA_COVER, 0);
   lv_obj_set_style_radius(nav, UI_NAV_H / 2, 0);
   lv_obj_set_style_pad_all(nav, 4, 0);
-  lv_obj_remove_flag(nav, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(nav, false);
   lv_obj_set_flex_flow(nav, LV_FLEX_FLOW_ROW);
   lv_obj_set_flex_align(nav, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
@@ -128,8 +128,8 @@ static void build_nav() {
     lv_obj_set_flex_flow(t, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(t, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(t, 2, 0);
-    lv_obj_remove_flag(t, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(t, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_scrollable(t, false);
+    lv_obj_set_clickable(t, true);
     if (icons[i]) {
       s_tab_icon[i] = lv_label_create(t);
       lv_label_set_text(s_tab_icon[i], icons[i]);
@@ -160,14 +160,14 @@ static void build_toast() {
   lv_obj_set_style_radius(s_toast, 24, 0);
   lv_obj_set_size(s_toast, LCD_W - 56, LV_SIZE_CONTENT);
   lv_obj_align(s_toast, LV_ALIGN_BOTTOM_MID, 0, -(UI_NAV_H + UI_NAV_MARGIN + 10));
-  lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_hidden(s_toast, true);
+  lv_obj_set_clickable(s_toast, false);
   s_toast_lbl = lv_label_create(s_toast);
   lv_obj_set_width(s_toast_lbl, LCD_W - 56 - 24);
   lv_label_set_long_mode(s_toast_lbl, LV_LABEL_LONG_WRAP);
   lv_obj_set_style_text_align(s_toast_lbl, LV_TEXT_ALIGN_CENTER, 0);
   s_toast_timer = lv_timer_create([](lv_timer_t *t) {
-    lv_obj_add_flag(s_toast, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(s_toast, true);
     lv_timer_pause(t);
   }, 2500, nullptr);
   lv_timer_pause(s_toast_timer);
@@ -181,7 +181,7 @@ static void build_pair_prompt() {
   lv_obj_set_size(s_pair_modal, LCD_W, LCD_H);
   lv_obj_set_style_bg_color(s_pair_modal, COL_BG, 0);
   lv_obj_set_style_bg_opa(s_pair_modal, LV_OPA_COVER, 0);
-  lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_pair_modal, true);
 
   lv_obj_t *t = lv_label_create(s_pair_modal);
   lv_label_set_text(t, "Pair with Muse?");
@@ -200,18 +200,18 @@ static void build_pair_prompt() {
 
   lv_obj_t *ok = ui_btn(s_pair_modal, LCD_W - 80, 72, COL_SPEAK, "Pair", COL_BG, &lv_font_montserrat_28);
   lv_obj_align(ok, LV_ALIGN_TOP_MID, 0, 250);
-  lv_obj_add_event_cb(ok, [](lv_event_t *) { muse_pair_confirm(true); lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); },
+  lv_obj_add_event_cb(ok, [](lv_event_t *) { muse_pair_confirm(true); lv_obj_set_hidden(s_pair_modal, true); },
                       LV_EVENT_CLICKED, nullptr);
   lv_obj_t *no = ui_btn(s_pair_modal, LCD_W - 80, 60, COL_CARD2, "Not now", COL_TEXT, &lv_font_montserrat_20);
   lv_obj_align(no, LV_ALIGN_TOP_MID, 0, 336);
-  lv_obj_add_event_cb(no, [](lv_event_t *) { muse_pair_confirm(false); lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); },
+  lv_obj_add_event_cb(no, [](lv_event_t *) { muse_pair_confirm(false); lv_obj_set_hidden(s_pair_modal, true); },
                       LV_EVENT_CLICKED, nullptr);
 
   lv_timer_create([](lv_timer_t *) {
     bool want = muse_pair_confirm_pending();
-    if (want == !lv_obj_has_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN)) return;
-    if (want) { lv_obj_remove_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN); ui_goto(0); }
-    else lv_obj_add_flag(s_pair_modal, LV_OBJ_FLAG_HIDDEN);
+    if (want == !lv_obj_is_hidden(s_pair_modal)) return;
+    if (want) { lv_obj_set_hidden(s_pair_modal, false); ui_goto(0); }
+    else lv_obj_set_hidden(s_pair_modal, true);
   }, 250, nullptr);
 }
 

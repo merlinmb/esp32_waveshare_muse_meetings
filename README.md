@@ -15,9 +15,10 @@ Firmware for the **Waveshare ESP32-S3-Touch-AMOLED-1.8** (368×448 AMOLED, ES831
 - Keep UI inside the ~55 px rounded corners (`UI_SAFE` = 24 px plus status-bar insets). Layout constants (status bar, tab bar, content area, 56 px touch targets) live in `src/ui/ui_theme.h`.
 - Core split: **Core 1** = LVGL, touch, IMU/power. **Core 0** = I²S capture, SD writer, Wi-Fi, Muse, TTS, uploads, on-chip STT (lowest priority).
 - All big buffers (LVGL draw buffers, 512 KB audio ring, PTT buffer, JSON docs) live in PSRAM.
-- Uses the legacy `driver/i2s.h` API with `platform = espressif32@^6.9.0` (Arduino-ESP32 2.x). I²S runs at a fixed 16 kHz full duplex; TTS audio is resampled to 16 kHz.
+- Builds on the [pioarduino](https://github.com/pioarduino/platform-espressif32) platform 55.03.313 (Arduino-ESP32 3.x, ESP-IDF 5) and still uses the legacy `driver/i2s.h` API. I²S runs at a fixed 16 kHz full duplex; TTS audio is resampled to 16 kHz.
 - **Audio:** ES8311 initialised with the register sequence from Waveshare's `15_ES8311` example (same on V1 and V2). The speaker amplifier enable is **GPIO46**, not the TCA9554 expander.
-- **Power:** AXP2101 PMU (battery %, charging, USB/VBUS detection, power key), PCF85063 RTC, QMI8658 IMU.
+- **Power:** AXP2101 PMU (battery %, charging, USB/VBUS detection, power key), PCF85063 RTC, QMI8658 IMU. The `PWR` key is on the PMU, not a GPIO, so it can't wake the ESP32 directly: during a nap its press is read from the PMU's IRQ register every 500 ms.
+- **I²C recovery:** a USB/esptool reset restarts only the ESP32, so a sensor caught mid-read can hold SDA low. At boot the bus is clocked free and given a STOP before `Wire` starts.
 - **TLS memory:** mbedTLS allocations are redirected to PSRAM (`mbedtls_platform_set_calloc_free` in `main.cpp`), so several TLS sessions (Muse link, TTS, uploads) fit alongside BLE.
 - **WebSockets library patch:** `scripts/patch_websockets.py` (a pre-build script) makes the library's 15 KB inbound frame limit overridable; `platformio.ini` raises it to 70 KB (`-DWEBSOCKETS_MAX_DATA_SIZE`) because Muse sends larger frames.
 
@@ -35,6 +36,7 @@ Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB ea
 | Define | Used for |
 |---|---|
 | `SECRET_WIFI_SSID` / `SECRET_WIFI_PASS` | fallback Wi-Fi network |
+| `SECRET_WIFI_SSID2` / `SECRET_WIFI_PASS2` | optional failover network (e.g. a phone hotspot), tried after the first |
 | `SECRET_AP_SSID` / `SECRET_AP_PASS` | setup access point (optional) |
 | `MUSE_GADGET_TOKEN` | Muse SDK token (`mgst_...`) |
 | `SECRET_TTS_URL` / `SECRET_TTS_KEY` | Kokoro / OpenAI-compatible TTS server and its Bearer key |
@@ -99,23 +101,28 @@ Talk to Muse is transcribed on the device by the [Oído](https://github.com/loku
 - **Settings:** web portal → *On-chip speech-to-text*: the *On-Chip Speech-to-Text (Oído)* switch (on by default), the two model paths and a status line with the last transcript. With STT off or not ready, Talk to Muse sends the WAV as before.
 - **Memory:** the engine's streaming state and as many weights as fit go to PSRAM (about 25% of the weights; the rest are read from flash). Its GEMM work buffers (~27 KB) are lent internal RAM only for the duration of an utterance. The STT task has a 13 KB stack.
 - **Speed:** about 1.75× real time on this board (upstream measures 0.54 on a bare ESP-IDF build with all weights in PSRAM and a 64 KB data cache), so the text follows a 10 s utterance by roughly 8 s. While Muse is thinking the avatar stays still to leave the CPU and memory bus to the engine.
+- **Recordings to Muse:** the Library's *↑ Muse* runs a recording of up to 30 s through the same engine, read from the SD card as one utterance. Push-to-talk isn't transcribed meanwhile and sends the WAV instead. Meeting uploads keep running, so no internal RAM is lent. The Muse SDK only documents `audio/wav` file items and image items, so the `text/plain` attachment may be refused. If Muse rejects it, the transcript is sent again inline after the prompt, and the serial log shows `[muse] text attachment refused`.
 - **Licences:** the engine code is GPL-3.0 (`lib/tinyasr/LICENSE`); the model files are CC BY-NC-SA 4.0 with Lokutor's terms (non-commercial) and are not part of this repository.
 
 ## Usage
-- **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse or the speech model is still loading (*Loading speech model...*); `BOOT` then shows why. While you speak the recognised words appear as you go; Muse gets the text only after the whole utterance is transcribed. tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
-- **Record:** big red button starts/stops, left button pauses/resumes, right button flags a key moment, plus an auto-sync toggle. The level meter only moves while recording. On this page `BOOT` toggles recording.
-- **Recordings:** tap an item to play, upload, read the AI summary, or delete.
+- **Muse screen:** hold **Talk to Muse** (or `BOOT`) to talk. The button is greyed out and ignores touches while the device isn't connected to Muse or the speech model is still loading (*Loading speech model...*); `BOOT` then shows why. While you speak the recognised words appear as you go; Muse gets the text only after the whole utterance is transcribed. The button also shows what Muse is doing (*Talk to Muse*, *Release to send*, *Thinking...*, *Speaking*). Tap the avatar to interrupt speech; rub the avatar for a happy reaction; shake the device for a dizzy one. Ask Muse to "start recording", "stop recording", "bookmark this moment" or "list my recent meetings" - it calls the device commands registered above.
+- **Record:** big red button starts/stops, left button pauses/resumes, right button flags a key moment. The level meter only moves while recording. On this page `BOOT` toggles recording.
+- **Recordings:** each row shows the date, length and size, and whether it is synced. Synced recordings stay on the SD card until you delete them. Tap a row for its menu:
+  - **Play** plays it; tap again to stop. **Upload** queues it for the meetings server.
+  - **↑ Muse** (recordings shorter than 30 s) transcribes it on the device with Oído, then sends the transcript to Muse as `transcript.txt` with the prompt *Review, and action any items in the attached file*. The button shows progress while transcribing. Muse's reply appears and is spoken on the Muse screen. The button is greyed out while Muse isn't connected or the recording is 30 s or longer, and it needs on-chip speech-to-text to be on and ready.
+  - **AI Summary** fetches the note the meetings server wrote for an uploaded recording (`GET /api/notes/<id>`).
+  - **Delete** removes the recording and its sidecar. **Back** closes the menu.
 - **Settings:**
   - **Wi-Fi:** scan and join networks.
   - **Muse:** pair or unpair.
   - **Display & Audio:** brightness, speaker volume, mic gain and the auto-nap timeout.
   - **Storage:** *Check SD card*; *Format SD card*, which erases everything after a second tap within 5 s, then recreates `/recordings` and `/transcripts`.
-  - **Services:** *Test TTS voice*; *Upload recordings*, which uploads every recording not yet on the server. The button stays disabled until the run finishes, and a toast gives the outcome.
+  - **Services:** *Test TTS voice*; *Auto-sync to meetings* (queue each recording for upload when it stops); *Upload recordings*, which uploads every recording not yet on the server. The button stays disabled until the run finishes, and a toast gives the outcome.
 - **Power:**
-  - **Nap:** after the nap timeout (not while recording or playing), the panel and amplifier switch off and the ESP32-S3 light-sleeps. Touch, `BOOT`, motion or plugging in USB wakes it. A short press of `PWR` naps immediately.
+  - **Nap:** after the nap timeout (not while recording or playing), the panel and amplifier switch off and the ESP32-S3 light-sleeps. A short press of `PWR` or `BOOT`, or plugging in USB, wakes it; touch and motion don't, so it stays asleep in a pocket. A short press of `PWR` also naps immediately. Shaking the device only animates the eyes and doesn't keep the screen awake.
   - **USB:** while USB power is connected, auto-nap is off, so flashing, serial logs, the Muse link and uploads aren't interrupted.
   - **Wi-Fi:** power save is off while connected (it stalled large uploads), and on while Bluetooth pairing runs, which needs it. After a nap, Wi-Fi reconnects cleanly with exponential backoff.
-  - **Off:** a long press of `PWR` unmounts the SD card and powers off.
+  - **Off:** a long press of `PWR` unmounts the SD card and powers off, awake or napping. Press `PWR` again to power on.
 
 ## Serial log
 115200 baud. Useful prefixes:

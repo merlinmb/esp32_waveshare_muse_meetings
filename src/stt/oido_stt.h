@@ -23,3 +23,9 @@ bool oido_stt_listen_start(void (*partial)(const String &text));  // false: not 
 void oido_stt_listen_cancel();
 // samples: the count ptt_stop() returned. false: STT went away, use the recording instead.
 bool oido_stt_listen_finish(size_t samples, void (*done)(const String &text));
+
+// A recording of up to 30 s (this firmware's 16 kHz mono WAV) transcribed from the SD card on the STT task. Push-to-talk
+// is not transcribed meanwhile (listen_start returns false). done runs on the STT task: ok false when it stopped (STT
+// unloaded, file unreadable or too long), text "" when there was no speech. false: STT not ready or already busy.
+bool oido_stt_file_start(const String &wav_path, void (*done)(bool ok, const String &text));
+int oido_stt_file_progress();  // 0..100 while a recording is being transcribed, else -1

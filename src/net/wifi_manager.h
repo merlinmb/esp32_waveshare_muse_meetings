@@ -20,6 +20,9 @@ void wifi_join(const String &ssid, const String &pass);  // save to NVS + connec
 // Used by BLE setup: the manager stops (re)connecting while held, so scans and joins have the radio to themselves.
 void wifi_setup_hold(bool hold);
 void wifi_setup_disconnect();  // hold the manager and leave the current network (BLE pairing start)
+// A short BLE advertising burst (Find My beacon) is about to run / has ended: Wi-Fi stays connected, with modem
+// sleep on meanwhile, as Wi-Fi + Bluetooth coexistence requires.
+void wifi_ble_burst(bool on);
 int wifi_scan_sync(std::vector<ScanItem> &out);          // blocking, with retries; sorted by signal
 // Blocking join; saves the network on success. On failure `reason` is a Muse wifi_failed reason
 // (not_found, wrong_password, timeout).

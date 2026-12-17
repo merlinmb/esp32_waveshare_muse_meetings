@@ -7,6 +7,8 @@
 #include "settings.h"
 #include "wifi_manager.h"
 #include "hw/sd_storage.h"
+#include "hw/display_touch.h"
+#include "hw/findmy_beacon.h"
 #include "net/muse_unchained.h"
 #include "muse/muse_store.h"
 #include "stt/oido_stt.h"
@@ -114,7 +116,9 @@ static void handle_root() {
        field("tts_model", "Model", g_cfg.tts_model) + field("tts_voice", "Voice", g_cfg.tts_voice) +
        "<label><input type=checkbox style=width:auto name=tts_enabled" + (g_cfg.tts_enabled ? " checked" : "") + "> Enabled</label>";
   h += "<h2>Device</h2><label><input type=checkbox style=width:auto name=touch_sound" +
-       String(g_cfg.touch_sound ? " checked" : "") + "> Click sound on touch</label>";
+       String(g_cfg.touch_sound ? " checked" : "") + "> Click sound on touch</label>" +
+       "<label><input type=checkbox style=width:auto name=flip_screen" + String(g_cfg.flip_screen ? " checked" : "") +
+       "> Flip screen (turn the picture upside down)</label>";
   h += "<h2>On-chip speech-to-text</h2><p class=card><span id=stt>" + esc(oido_stt_status()) +
        "</span><br><span id=stt_last></span></p><label><input type=checkbox style=width:auto name=oido_stt_enabled" +
        String(g_cfg.oido_stt_enabled ? " checked" : "") +
@@ -122,6 +126,10 @@ static void handle_root() {
        field("oido_tnm_path", "Acoustic model on the SD card (.tnm; copied into flash once)", g_cfg.oido_tnm_path) +
        field("oido_tlm_path", "Language model on the SD card (.tlm; blank = none, slightly less accurate)", g_cfg.oido_tlm_path) +
        FPSTR(STT_JS);
+  h += "<h2>Find My beacon</h2><p class=card>" + esc(findmy_status()) +
+       "</p><label><input type=checkbox style=width:auto name=findmy_enabled" + String(g_cfg.findmy_enabled ? " checked" : "") +
+       "> Let Apple's Find My network locate this device (Macless-Haystack keys)</label>" +
+       field("findmy_keys_path", "Key file on the SD card (PREFIX_keyfile from generate_keys.py)", g_cfg.findmy_keys_path);
   h += "<h2>Meetings</h2>" + field("meetings_url", "Server URL", g_cfg.meetings_url) +
        field("meetings_key", "Upload token (blank = keep current)", "");
   h += "<button>Save</button></form><h2>Recordings</h2><ul>";
@@ -141,6 +149,7 @@ static void handle_save() {
   if (has("tts_voice")) g_cfg.tts_voice = server.arg("tts_voice");
   g_cfg.tts_enabled = server.hasArg("tts_enabled");
   g_cfg.touch_sound = server.hasArg("touch_sound");
+  g_cfg.flip_screen = server.hasArg("flip_screen");
   if (has("meetings_url")) g_cfg.meetings_url = server.arg("meetings_url");
   bool stt_en = server.hasArg("oido_stt_enabled");
   String tnm = has("oido_tnm_path") ? server.arg("oido_tnm_path") : g_cfg.oido_tnm_path;  // blank keeps the current
@@ -151,8 +160,16 @@ static void handle_save() {
   g_cfg.oido_stt_enabled = stt_en;
   g_cfg.oido_tnm_path = tnm;
   g_cfg.oido_tlm_path = tlm;
+  bool fm_en = server.hasArg("findmy_enabled");
+  String fm_path = has("findmy_keys_path") ? server.arg("findmy_keys_path") : g_cfg.findmy_keys_path;
+  fm_path.trim();
+  bool fm_changed = fm_en != g_cfg.findmy_enabled || fm_path != g_cfg.findmy_keys_path;
+  g_cfg.findmy_enabled = fm_en;
+  g_cfg.findmy_keys_path = fm_path;
   settings_save();
   if (stt_changed) oido_stt_apply();
+  if (fm_changed) findmy_apply();
+  display_set_flip(g_cfg.flip_screen);
   if (has("ssid")) wifi_join(server.arg("ssid"), server.arg("pass"));
   server.sendHeader("Location", "/");
   server.send(303);
@@ -199,4 +216,7 @@ static void web_task(void *) {
   }
 }
 
-void web_portal_begin() { xTaskCreatePinnedToCore(web_task, "web", 10240, nullptr, 1, nullptr, CORE_NET); }
+// PSRAM stack (internal RAM is scarce): settings and Wi-Fi credentials reach NVS through flash_safe().
+void web_portal_begin() {
+  xTaskCreatePinnedToCoreWithCaps(web_task, "web", 10240, nullptr, 1, nullptr, CORE_NET, MALLOC_CAP_SPIRAM);
+}

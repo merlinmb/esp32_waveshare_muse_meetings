@@ -11,6 +11,8 @@
 #include "hw/power_imu.h"
 #include "hw/audio_codec.h"
 #include "hw/sd_storage.h"
+#include "hw/flash_safe.h"
+#include "hw/findmy_beacon.h"
 #include "net/wifi_manager.h"
 #include "net/muse_unchained.h"
 #include "net/meetings_sync.h"
@@ -76,6 +78,7 @@ static void reserve_dma_pool() {
 void setup() {
   Serial.begin(115200);
   reserve_dma_pool();
+  flash_safe_begin();  // before the tasks that run on PSRAM stacks (muse, sync, web)
   pinMode(PIN_BOOT, INPUT_PULLUP);
   delay(200);
   static const char *reasons[] = {"unknown", "power-on", "external pin", "software restart", "crash (panic)",
@@ -116,9 +119,11 @@ void setup() {
   muse_begin();
   meetings_begin();
   web_portal_begin();
+  findmy_apply();    // Find My beacon bursts, when enabled (keys from the SD card)
   oido_stt_begin();  // on-chip speech-to-text for Talk to Muse, when enabled (loads in its own task)
   xTaskCreatePinnedToCore(time_task, "time", 4096, nullptr, 1, nullptr, CORE_NET);
   Serial.println("[boot] Startup complete");
 }
 
-void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }
+// loop() has no work: delete the Arduino loop task to give its 8 KB internal-RAM stack back.
+void loop() { vTaskDelete(nullptr); }

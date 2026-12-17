@@ -1,4 +1,5 @@
 #include "muse_tts.h"
+#include <WiFi.h>
 #include <HTTPClient.h>
 #include <MP3DecoderHelix.h>
 #include <freertos/stream_buffer.h>

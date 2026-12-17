@@ -157,7 +157,7 @@ lv_obj_t *muse_avatar_create(lv_obj_t *parent, int w, int h) {
 
   s_eye_w = w * 0.16f;
   s_eye_h = h * 0.38f;
-  int space = w * 0.08f, radius = s_eye_w * 0.3f;
+  int space = w * 0.05f, radius = s_eye_w * 0.3f;
   auto &e = *s_eyes;
   e.setWidth(s_eye_w, s_eye_w);
   e.setHeight(s_eye_h, s_eye_h);
@@ -171,7 +171,7 @@ lv_obj_t *muse_avatar_create(lv_obj_t *parent, int w, int h) {
   e.eyeRx = e.eyeRxNext = x0 + s_eye_w + space;
   e.eyeLy = e.eyeLyNext = e.eyeRy = e.eyeRyNext = y0;
 
-  lv_obj_add_flag(s_img, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_clickable(s_img, true);
   lv_timer_create(tick, 10, nullptr);
   return s_img;
 }

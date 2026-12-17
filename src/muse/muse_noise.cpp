@@ -143,10 +143,10 @@ NoiseInitiator::NoiseInitiator() {
 void NoiseInitiator::mixHash(const uint8_t *d, size_t n) {
   mbedtls_sha256_context c;
   mbedtls_sha256_init(&c);
-  mbedtls_sha256_starts_ret(&c, 0);
-  mbedtls_sha256_update_ret(&c, h_, 32);
-  if (n) mbedtls_sha256_update_ret(&c, d, n);
-  mbedtls_sha256_finish_ret(&c, h_);
+  mbedtls_sha256_starts(&c, 0);
+  mbedtls_sha256_update(&c, h_, 32);
+  if (n) mbedtls_sha256_update(&c, d, n);
+  mbedtls_sha256_finish(&c, h_);
   mbedtls_sha256_free(&c);
 }
 

@@ -11,6 +11,7 @@
 #include "muse/muse_ble.h"
 #include "muse/muse_store.h"
 #include "settings.h"
+#include "hw/findmy_beacon.h"
 
 static lv_obj_t *s_wifi_list, *s_kb_modal, *s_kb, *s_pw, *s_kb_title, *s_ip, *s_wifi_stat, *s_sd_stat, *s_muse_stat, *s_scan_btn_lbl;
 static String s_pick_ssid;
@@ -31,7 +32,7 @@ static lv_obj_t *info_card(lv_obj_t *p) {
   lv_obj_t *c = lv_obj_create(p);
   ui_style_card(c);
   lv_obj_set_size(c, lv_pct(100), LV_SIZE_CONTENT);
-  lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(c, false);
   lv_obj_t *l = lv_label_create(c);
   lv_obj_set_width(l, lv_pct(100));
   lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -48,7 +49,7 @@ static void slider_row(lv_obj_t *p, const char *name, int mn, int mx, int val, c
   lv_obj_t *card = lv_obj_create(p);
   ui_style_card(card);
   lv_obj_set_size(card, lv_pct(100), 84);
-  lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+  lv_obj_set_scrollable(card, false);
   lv_obj_set_style_pad_hor(card, 18, 0);
 
   lv_obj_t *l = lv_label_create(card);
@@ -80,6 +81,28 @@ static void slider_row(lv_obj_t *p, const char *name, int mn, int mx, int val, c
     c->cb(x);
   }, LV_EVENT_VALUE_CHANGED, ctx);
   lv_obj_add_event_cb(s, [](lv_event_t *) { settings_save(); }, LV_EVENT_RELEASED, nullptr);
+}
+
+// Card with a name and an on/off switch; cb gets the new state.
+static void switch_row(lv_obj_t *p, const char *name, bool on, void (*cb)(bool)) {
+  lv_obj_t *row = lv_obj_create(p);
+  ui_style_card(row);
+  lv_obj_set_size(row, lv_pct(100), UI_BTN_H);
+  lv_obj_set_scrollable(row, false);
+  lv_obj_set_style_pad_hor(row, 16, 0);
+  lv_obj_t *l = lv_label_create(row);
+  lv_label_set_text(l, name);
+  lv_obj_set_style_text_font(l, &lv_font_montserrat_16, 0);
+  lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *sw = lv_switch_create(row);
+  lv_obj_set_size(sw, 60, 32);
+  lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(sw, COL_OK, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_ext_click_area(sw, 12);
+  if (on) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, [](lv_event_t *e) {
+    ((void (*)(bool))lv_event_get_user_data(e))(lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED));
+  }, LV_EVENT_VALUE_CHANGED, (void *)cb);
 }
 
 static void fill_wifi(const std::vector<ScanItem> &items) {
@@ -120,7 +143,7 @@ static void fill_wifi(const std::vector<ScanItem> &items) {
       if (!sec) { wifi_join(s_pick_ssid, ""); ui_toast("Connecting..."); return; }
       lv_textarea_set_text(s_pw, "");
       lv_label_set_text_fmt(s_kb_title, "Password for %s", s_pick_ssid.c_str());
-      lv_obj_remove_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+      lv_obj_set_hidden(s_kb_modal, false);
     }, LV_EVENT_CLICKED, ssid);
     lv_obj_add_event_cb(b, [](lv_event_t *e) { delete (String *)lv_event_get_user_data(e); }, LV_EVENT_DELETE, ssid);
   }
@@ -139,7 +162,7 @@ static void scan_poll(lv_timer_t *t) {
 static void kb_join() {
   wifi_join(s_pick_ssid, lv_textarea_get_text(s_pw));
   ui_toast("Saved - connecting");
-  lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_kb_modal, true);
 }
 
 static void status_refresh(lv_timer_t *t) {
@@ -151,8 +174,11 @@ static void status_refresh(lv_timer_t *t) {
   else
     lv_label_set_text(s_wifi_stat, "Connecting...");
 
-  if (sd_ready()) lv_label_set_text_fmt(s_sd_stat, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
-  else lv_label_set_text(s_sd_stat, "No SD card detected");
+  if (sd_ready()) {
+    char buf[40];  // LVGL's printf has no float support (LV_USE_FLOAT 0)
+    snprintf(buf, sizeof buf, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
+    lv_label_set_text(s_sd_stat, buf);
+  } else lv_label_set_text(s_sd_stat, "No SD card detected");
 
   {
     String ms = muse_is_paired() ? "Paired as " + muse_identity().node_id() + "\n" + muse_status_text() : muse_status_text();
@@ -212,11 +238,25 @@ void scr_settings_build(lv_obj_t *page) {
     ui_toast("Unpaired from Muse");
   }, LV_EVENT_CLICKED, nullptr);
 
+  section(c, "Find My");
+  switch_row(c, "Find My beacon", g_cfg.findmy_enabled, [](bool on) {
+    g_cfg.findmy_enabled = on;
+    settings_save();
+    findmy_apply();
+    if (on) ui_toast("Keys: " + g_cfg.findmy_keys_path + " on the SD card");
+  });
+
   section(c, "Display & Audio");
   slider_row(c, "Brightness", 10, 100, g_cfg.brightness, "%", [](int v) { g_cfg.brightness = v; display_set_brightness(v); });
   slider_row(c, "Speaker volume", 0, 100, g_cfg.speaker_vol, "%", [](int v) { g_cfg.speaker_vol = v; audio_set_volume(v); });
   slider_row(c, "Mic gain", 0, 10, g_cfg.mic_gain, "", [](int v) { g_cfg.mic_gain = v; audio_set_mic_gain(v); });
   slider_row(c, "Auto-nap (0 = never)", 0, 300, g_cfg.nap_timeout, " s", [](int v) { g_cfg.nap_timeout = v; });
+
+  switch_row(c, "Flip screen", g_cfg.flip_screen, [](bool on) {
+    g_cfg.flip_screen = on;
+    settings_save();
+    display_set_flip(on);
+  });
 
   section(c, "Storage");
   s_sd_stat = info_card(c);
@@ -284,6 +324,27 @@ void scr_settings_build(lv_obj_t *page) {
     }, "tts_test", 16384, nullptr, 3, nullptr, CORE_NET);
   }, LV_EVENT_CLICKED, nullptr);
 
+  // Auto-sync row
+  lv_obj_t *sync_row = lv_obj_create(c);
+  ui_style_card(sync_row);
+  lv_obj_set_size(sync_row, lv_pct(100), UI_BTN_H);
+  lv_obj_set_scrollable(sync_row, false);
+  lv_obj_set_style_pad_hor(sync_row, 16, 0);
+  lv_obj_t *sl = lv_label_create(sync_row);
+  lv_label_set_text(sl, "Auto-sync to meetings");
+  lv_obj_set_style_text_font(sl, &lv_font_montserrat_16, 0);
+  lv_obj_align(sl, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_t *sync_sw = lv_switch_create(sync_row);
+  lv_obj_set_size(sync_sw, 60, 32);
+  lv_obj_align(sync_sw, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_bg_color(sync_sw, COL_OK, LV_PART_INDICATOR | LV_STATE_CHECKED);
+  lv_obj_set_ext_click_area(sync_sw, 12);
+  if (g_cfg.auto_sync) lv_obj_add_state(sync_sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sync_sw, [](lv_event_t *e) {
+    g_cfg.auto_sync = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+    settings_save();
+  }, LV_EVENT_VALUE_CHANGED, nullptr);
+
   lv_obj_t *up = ui_btn(c, lv_pct(100), UI_BTN_H, COL_MUSE, LV_SYMBOL_UPLOAD "  Upload recordings", COL_BG, &lv_font_montserrat_20);
   lv_obj_add_event_cb(up, [](lv_event_t *e) {
     if (!sd_ready()) { ui_toast("No SD card"); return; }
@@ -301,11 +362,11 @@ void scr_settings_build(lv_obj_t *page) {
   lv_obj_set_size(s_kb_modal, LCD_W, LCD_H);
   lv_obj_set_style_bg_color(s_kb_modal, COL_BG, 0);
   lv_obj_set_style_bg_opa(s_kb_modal, LV_OPA_COVER, 0);
-  lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_set_hidden(s_kb_modal, true);
 
   lv_obj_t *cancel = ui_btn(s_kb_modal, 120, 50, COL_CARD2, "Cancel", COL_TEXT, &lv_font_montserrat_16);
   lv_obj_set_pos(cancel, 40, 22);
-  lv_obj_add_event_cb(cancel, [](lv_event_t *) { lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN); }, LV_EVENT_CLICKED, nullptr);
+  lv_obj_add_event_cb(cancel, [](lv_event_t *) { lv_obj_set_hidden(s_kb_modal, true); }, LV_EVENT_CLICKED, nullptr);
   lv_obj_t *join = ui_btn(s_kb_modal, 140, 50, COL_MUSE, "Connect", COL_BG, &lv_font_montserrat_16);
   lv_obj_set_pos(join, LCD_W - 40 - 140, 22);
   lv_obj_add_event_cb(join, [](lv_event_t *) { kb_join(); }, LV_EVENT_CLICKED, nullptr);
@@ -333,6 +394,6 @@ void scr_settings_build(lv_obj_t *page) {
   lv_obj_add_event_cb(s_kb, [](lv_event_t *e) {
     lv_event_code_t c = lv_event_get_code(e);
     if (c == LV_EVENT_READY) kb_join();
-    else if (c == LV_EVENT_CANCEL) lv_obj_add_flag(s_kb_modal, LV_OBJ_FLAG_HIDDEN);
+    else if (c == LV_EVENT_CANCEL) lv_obj_set_hidden(s_kb_modal, true);
   }, LV_EVENT_ALL, nullptr);
 }

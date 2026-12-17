@@ -1,4 +1,6 @@
 #include "power_imu.h"
+#include "findmy_beacon.h"
+#include "flash_safe.h"
 #include <Wire.h>
 #include <XPowersLib.h>
 #include <esp_sleep.h>
@@ -84,7 +86,7 @@ static void imu_poll() {
   if (!imu_read_mag(m)) return;
   float delta = fabsf(m - s_last_mag);
   s_last_mag = m;
-  if (delta > 0.9f) { s_shake = true; power_note_activity(); }
+  if (delta > 0.9f) s_shake = true;  // eyes react only; pocket motion must not keep the screen awake
   else if (delta > 0.35f) { s_lift = true; }
 }
 
@@ -93,25 +95,28 @@ static void enter_nap() {
   audio_pa_enable(false);
   display_power(false);
   gpio_wakeup_enable((gpio_num_t)PIN_BOOT, GPIO_INTR_LOW_LEVEL);
-  gpio_wakeup_enable((gpio_num_t)PIN_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
   esp_sleep_enable_gpio_wakeup();
-  esp_sleep_enable_timer_wakeup(300 * 1000);  // poll IMU for motion-wake
-  for (uint32_t n = 0;; n++) {
+  // No motion- or touch-wake: the device lives in a pocket. Only the buttons or USB power wake it.
+  // The side power button sits on the PMU, not on a GPIO, so its press is polled over I2C on each timer wake.
+  esp_sleep_enable_timer_wakeup(500 * 1000);  // the PMU latches the press, so slower polling only delays the wake
+  if (s_pmu_ok) { i2c_lock(); pmu.clearIrqStatus(); i2c_unlock(); }
+  findmy_quiesce();  // a Find My burst must not straddle a light sleep
+  uint32_t sleeps = 0;
+  for (;;) {
     esp_light_sleep_start();
     uint32_t cause = esp_sleep_get_wakeup_cause();
     if (cause == ESP_SLEEP_WAKEUP_GPIO) break;
-    if (s_pmu_ok && n % 4 == 0) {  // plugged into USB (~every 1.2 s): wake and stay awake
+    if (s_pmu_ok) {
       i2c_lock();
-      bool vbus = pmu.isVbusIn();
+      pmu.getIrqStatus();
+      bool shortPress = pmu.isPekeyShortPressIrq(), longPress = pmu.isPekeyLongPressIrq();
+      pmu.clearIrqStatus();
+      bool vbus = pmu.isVbusIn();  // plugged into USB: wake and stay awake
       i2c_unlock();
-      if (vbus) break;
+      if (longPress) power_shutdown();
+      if (shortPress || vbus) break;
     }
-    float m;
-    if (imu_read_mag(m)) {
-      bool moved = fabsf(m - s_last_mag) > 0.5f;
-      s_last_mag = m;
-      if (moved) break;
-    }
+    if (++sleeps % 120 == 0) findmy_nap_burst();  // 120 x 500 ms: the beacon's once-a-minute burst
   }
 }
 
@@ -237,11 +242,14 @@ static String fmt(const char *f) {
 String rtc_stamp() {
   String s = fmt("%Y%m%d_%H%M%S");
   if (s.length()) return s;
-  Preferences p;
-  p.begin("rec", false);
-  uint32_t n = p.getUInt("seq", 0) + 1;
-  p.putUInt("seq", n);
-  p.end();
+  uint32_t n = 0;
+  flash_safe([&] {
+    Preferences p;
+    p.begin("rec", false);
+    n = p.getUInt("seq", 0) + 1;
+    p.putUInt("seq", n);
+    p.end();
+  });
   char b[24];
   snprintf(b, sizeof b, "unsynced_%05u", (unsigned)n);
   return b;

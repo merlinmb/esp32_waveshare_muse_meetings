@@ -191,7 +191,10 @@ static void sync_task(void *) {
   }
 }
 
-void meetings_begin() { xTaskCreatePinnedToCore(sync_task, "sync", 12288, nullptr, 2, &s_task, CORE_NET); }
+// PSRAM stack (internal RAM is scarce): this task never touches flash.
+void meetings_begin() {
+  xTaskCreatePinnedToCoreWithCaps(sync_task, "sync", 12288, nullptr, 2, &s_task, CORE_NET, MALLOC_CAP_SPIRAM);
+}
 
 // ---- Reading back from the meetings server ----
 // The REST endpoints the server's own mcp-server wraps, called directly with the upload token

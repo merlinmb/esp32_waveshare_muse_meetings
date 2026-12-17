@@ -12,6 +12,7 @@ static volatile bool s_ap = false;
 static volatile bool s_wake_pending = false;
 static String s_pref_ssid, s_pref_pass, s_ap_ssid;
 
+static volatile bool s_ble_burst = false;  // a Find My beacon burst runs: keep modem sleep on (coexistence)
 static volatile bool s_hold = false;       // a setup (BLE pairing) owns the radio: no background connects/scans
 static volatile bool s_busy = false;       // the manager task is inside a connect pass
 static volatile uint8_t s_last_reason = 0;  // last STA disconnect reason reported by the driver
@@ -92,7 +93,8 @@ static bool try_connect(const String &ssid, const String &pass, uint32_t timeout
   return false;
 }
 
-// Order: network just picked on-screen, saved networks, then the secrets.h network as last resort.
+// Order: network just picked on-screen, saved networks, then the secrets.h networks (primary, then
+// failover such as a phone hotspot) as last resort.
 // A network is skipped only if the same SSID *and* password were already tried: a saved entry with a
 // mistyped password must not hide the correct one from secrets.h.
 static bool connect_any() {
@@ -109,8 +111,11 @@ static bool connect_any() {
     if (!wifi_creds_get(i, s, p)) continue;
     if (attempt(s, p, 10000)) return true;
   }
-  String s, p;
-  return wifi_secret_creds(s, p) && attempt(s, p, 12000);
+  for (int i = 0; i < 2; i++) {
+    String s, p;
+    if (wifi_secret_creds(i, s, p) && attempt(s, p, 12000)) return true;
+  }
+  return false;
 }
 
 static void start_ap() {
@@ -147,7 +152,7 @@ static void wifi_task(void *) {
       // Modem sleep stalls sustained uploads (ACKs arrive while the radio sleeps; seen with mesh APs),
       // so keep the radio awake while online. Never while BLE runs: pairing holds the manager (s_hold)
       // and switches power save back on first, as Wi-Fi + Bluetooth coexistence requires.
-      if (WiFi.getSleep()) { WiFi.setSleep(false); Serial.println("WiFi: power save off"); }
+      if (!s_ble_burst && WiFi.getSleep()) { WiFi.setSleep(false); Serial.println("WiFi: power save off"); }
       backoff = 2000;
       continue;
     }
@@ -192,6 +197,13 @@ void wifi_setup_hold(bool hold) {
 
 static void wait_manager_idle() {
   for (int i = 0; i < 100 && s_busy; i++) vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+void wifi_ble_burst(bool on) {
+  s_ble_burst = on;
+  if (!on) return;          // the manager turns power save off again on its next pass
+  wait_manager_idle();      // it may be between checking the flag and switching power save off
+  WiFi.setSleep(true);
 }
 
 void wifi_setup_disconnect() {

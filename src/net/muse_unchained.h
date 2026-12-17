@@ -20,7 +20,10 @@ String muse_last_transcript();
 void muse_ptt_begin();                     // start capturing mic
 void muse_ptt_end();                       // stop, send the voice note, speak the answer
 void muse_interrupt();                     // stop TTS playback
-void muse_ask_text(const String &text);    // text query
+bool muse_ask_text(const String &text);    // text query; false while another turn is under way (nothing sent)
+// prompt with content attached as transcript.txt (text/plain); if Muse refuses the attachment, the content is sent
+// inline after the prompt instead. false while another turn is under way (nothing sent).
+bool muse_ask_with_text_file(const String &prompt, const String &content);
 void muse_set_error_cb(void (*cb)(const char *));  // UI toast hook (not paired, rejected, ...)
 
 void muse_notify_pairing_changed();        // wake the session task after pairing / unpairing
