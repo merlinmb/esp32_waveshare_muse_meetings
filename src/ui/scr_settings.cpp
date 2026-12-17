@@ -174,8 +174,11 @@ static void status_refresh(lv_timer_t *t) {
   else
     lv_label_set_text(s_wifi_stat, "Connecting...");
 
-  if (sd_ready()) lv_label_set_text_fmt(s_sd_stat, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
-  else lv_label_set_text(s_sd_stat, "No SD card detected");
+  if (sd_ready()) {
+    char buf[40];  // LVGL's printf has no float support (LV_USE_FLOAT 0)
+    snprintf(buf, sizeof buf, "SD card ready\n%.1f GB free", sd_free_bytes() / 1073741824.0);
+    lv_label_set_text(s_sd_stat, buf);
+  } else lv_label_set_text(s_sd_stat, "No SD card detected");
 
   {
     String ms = muse_is_paired() ? "Paired as " + muse_identity().node_id() + "\n" + muse_status_text() : muse_status_text();
