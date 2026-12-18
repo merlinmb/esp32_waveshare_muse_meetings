@@ -18,6 +18,9 @@
 #ifndef SECRET_MEETINGS_KEY
 #define SECRET_MEETINGS_KEY ""
 #endif
+#ifndef SECRET_FINDMY_KEYS_PATH
+#define SECRET_FINDMY_KEYS_PATH "/haystack/keyfile"
+#endif
 
 Settings g_cfg;
 
@@ -54,7 +57,7 @@ void settings_load() {
   g_cfg.oido_tnm_path = pstr(p, "oido_tnm", "/models/oido_v2b.tnm");
   g_cfg.oido_tlm_path = pstr(p, "oido_tlm", "/models/oido_v2.tlm");
   g_cfg.findmy_enabled = p.getBool("findmy_en", false);
-  g_cfg.findmy_keys_path = pstr(p, "findmy_keys", "/haystack/keyfile");
+  g_cfg.findmy_keys_path = pstr_set(p, "findmy_keys", SECRET_FINDMY_KEYS_PATH);
   p.end();
 }
 

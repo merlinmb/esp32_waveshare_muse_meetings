@@ -31,7 +31,7 @@ pio device monitor
 Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB each, `oido` ~6.8 MB (data, subtype 0x40) holding the speech model. It replaced the unused `littlefs` partition, so a device built before that needs one USB flash to take the new table.
 
 ## First-time setup
-`include/secrets.h` holds first-boot defaults. Values saved later in the web portal or on the device (NVS) take precedence, except that an empty saved value falls back to `secrets.h` for the TTS and meetings URL/keys.
+`include/secrets.h` holds first-boot defaults. Values saved later in the web portal or on the device (NVS) take precedence, except that an empty saved value falls back to `secrets.h` for the TTS and meetings URL/keys and the Find My key file path.
 
 | Define | Used for |
 |---|---|
@@ -41,6 +41,7 @@ Partition table (`partitions.csv`): nvs 32 KB, otadata 8 KB, app0/app1 4.5 MB ea
 | `MUSE_GADGET_TOKEN` | Muse SDK token (`mgst_...`) |
 | `SECRET_TTS_URL` / `SECRET_TTS_KEY` | Kokoro / OpenAI-compatible TTS server and its Bearer key |
 | `SECRET_MEETINGS_URL` / `SECRET_MEETINGS_KEY` | meeting-buddy server and its `UPLOAD_TOKEN` |
+| `SECRET_FINDMY_KEYS_PATH` | Find My (Haystack) key file on the SD card (default `/haystack/keyfile`) |
 
 1. If no saved network can be joined, the device falls back to the network in `include/secrets.h` (`SECRET_WIFI_SSID` / `SECRET_WIFI_PASS`) and, if that also fails, starts the setup AP (**`MuseBuddy-Setup`** by default, override with `SECRET_AP_SSID` / `SECRET_AP_PASS`); browse to `http://192.168.4.1`. Otherwise use Settings → *Scan Wi-Fi* on the device, or open `http://<device-ip>`.
 2. The **web portal** (port 80) lets you paste long values: Muse SDK token, TTS URL/key/model/voice, meetings URL / upload token, and download `.wav` recordings. Key fields left blank keep the current value. Everything is stored in NVS (`Preferences`).

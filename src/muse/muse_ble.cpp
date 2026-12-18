@@ -404,22 +404,21 @@ static size_t s_free_before_ble = 0;  // logged against the free RAM once advert
 // crashing the touch task) when it starts. Keep that RAM (under 1 KB on the S3) for the controller.
 extern "C" bool bleInUse(void) { return true; }
 
-// NimBLE init/deinit need an internal stack (init reads the stored bonds from NVS) and more of it than
-// flash_safe()'s shared 6 KB: the pair task's own stack is in PSRAM, so they run on a short-lived helper task.
-struct BleJob { bool start; const char *name; TaskHandle_t waiter; };
+// NimBLE init needs an internal stack (it reads the stored bonds from NVS) and more of it than flash_safe()'s
+// shared 6 KB: the pair task's own stack is in PSRAM, so it runs on a short-lived helper task.
+struct BleJob { const char *name; TaskHandle_t waiter; };
 static void ble_job_task(void *arg) {
   BleJob *j = (BleJob *)arg;
-  if (j->start) NimBLEDevice::init(j->name);
-  else NimBLEDevice::deinit(true);
-  Serial.printf("[pair] Bluetooth %s used %u of %u stack bytes\n", j->start ? "start" : "stop",
+  NimBLEDevice::init(j->name);
+  Serial.printf("[pair] Bluetooth start used %u of %u stack bytes\n",
                 (unsigned)(BLE_JOB_STACK - uxTaskGetStackHighWaterMark(nullptr)), (unsigned)BLE_JOB_STACK);
   xTaskNotifyGive(j->waiter);
   vTaskDelete(nullptr);
 }
-static bool ble_job(bool start, const char *name = "") {
-  BleJob j{start, name, xTaskGetCurrentTaskHandle()};
+static bool ble_start(const char *name) {
+  BleJob j{name, xTaskGetCurrentTaskHandle()};
   if (xTaskCreatePinnedToCore(ble_job_task, "ble_job", BLE_JOB_STACK, &j, 2, nullptr, CORE_NET) != pdPASS) {
-    Serial.println("[pair] no internal RAM for the Bluetooth start/stop task");
+    Serial.println("[pair] no internal RAM for the Bluetooth start task");
     return false;
   }
   ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
@@ -436,7 +435,7 @@ static void radio_start() {
   s_asm.reset();
   s_plaintext_blocked = false;
   const std::string name = id.ble_name().c_str();
-  if (!ble_job(true, name.c_str())) {
+  if (!ble_start(name.c_str())) {
     wifi_setup_hold(false);
     s_open = false;
     s_phase = MusePairPhase::Failed;
@@ -470,7 +469,13 @@ static void radio_start() {
 
 static void radio_stop() {
   if (!s_radio_on) return;
-  ble_job(false);
+  // On this task's PSRAM stack: deinit does not touch flash, and a helper task's internal stack may not fit while
+  // Bluetooth is up. Skipping deinit would leave Bluetooth holding its RAM until the next reboot.
+  NimBLEDevice::deinit(true);
+  if (NimBLEDevice::getInitialized()) Serial.println("[pair] Bluetooth did not stop: its RAM is still in use");
+  else Serial.printf("[pair] Bluetooth stopped (internal RAM free %u, largest block %u)\n",
+                     (unsigned)heap_caps_get_free_size(BLE_RAM_CAPS),
+                     (unsigned)heap_caps_get_largest_free_block(BLE_RAM_CAPS));
   wifi_setup_hold(false);  // after BLE is down: the manager then turns Wi-Fi power save off
   s_server = nullptr;
   s_tx = nullptr;
@@ -611,7 +616,7 @@ void muse_pair_start(uint32_t window_ms) {
   portEXIT_CRITICAL(&s_task_mux);
   if (!spawn) return;
   // Stack and RX queue in PSRAM: the internal RAM they would take (~26 KB) is what Bluetooth needs.
-  // Its flash access goes through ble_job() (NimBLE init/deinit) and flash_safe() (NVS saves, firmware hash).
+  // Its flash access goes through ble_start() (NimBLE init) and flash_safe() (NVS saves, firmware hash).
   s_rxq = xQueueCreateWithCaps(12, sizeof(RxPacket), MALLOC_CAP_SPIRAM);
   if (!s_rxq || xTaskCreatePinnedToCoreWithCaps(pair_task, "muse_pair", 20480, nullptr, 2, nullptr, CORE_NET,
                                                 MALLOC_CAP_SPIRAM) != pdPASS) {
