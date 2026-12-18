@@ -1,9 +1,9 @@
 #include "web_portal.h"
 #include <WebServer.h>
-#include <DNSServer.h>
 #include <WiFi.h>
 #include <SD_MMC.h>
 #include <ArduinoJson.h>
+#include <lwip/sockets.h>
 #include "settings.h"
 #include "wifi_manager.h"
 #include "hw/sd_storage.h"
@@ -196,9 +196,44 @@ static void handle_not_found() {
   }
 }
 
+// Captive-portal DNS: every name resolves to the device, so phones open the setup page by themselves. Served
+// from the web task because the Arduino DNSServer's AsyncUDP task (5 KB internal RAM) is never freed.
+static int dns_open() {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return -1;
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(53);
+  if (bind(fd, (sockaddr *)&a, sizeof a) < 0) { close(fd); return -1; }
+  return fd;
+}
+
+static void dns_poll(int fd, uint32_t ip) {
+  uint8_t b[512 + 16];  // a query, plus room for the answer
+  sockaddr_in from;
+  socklen_t from_len = sizeof from;
+  int n = recvfrom(fd, b, 512, MSG_DONTWAIT, (sockaddr *)&from, &from_len);
+  if (n < 17 || (b[2] & 0xF8) || b[4] || b[5] != 1) return;  // only standard queries with one question
+  int q = 12;
+  while (q < n && b[q]) q += b[q] + 1;  // skip the name's labels
+  q += 5;                               // its final zero, type, class
+  if (q > n) return;
+  bool is_a = !b[q - 4] && (b[q - 3] == 1 || b[q - 3] == 255);  // A or ANY; others get an empty answer
+  b[2] |= 0x80;                                                 // response
+  b[3] = 0;
+  memset(&b[6], 0, 6);                                          // drops any EDNS record of the query
+  if (is_a) {
+    b[7] = 1;
+    static const uint8_t rr[12] = {0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4};  // same name, A, IN, 60 s, 4 bytes
+    memcpy(&b[q], rr, sizeof rr);
+    memcpy(&b[q + 12], &ip, 4);
+    q += 16;
+  }
+  sendto(fd, b, q, 0, (sockaddr *)&from, from_len);
+}
+
 static void web_task(void *) {
-  static DNSServer dns;
-  bool dns_on = false;
+  int dns = -1;
   server.on("/", HTTP_GET, handle_root);
   server.on("/scan", HTTP_GET, handle_scan);
   server.on("/save", HTTP_POST, handle_save);
@@ -208,9 +243,9 @@ static void web_task(void *) {
   server.begin();
   for (;;) {
     bool ap = wifi_ap_mode();
-    if (ap && !dns_on) { dns.start(53, "*", WiFi.softAPIP()); dns_on = true; }
-    else if (!ap && dns_on) { dns.stop(); dns_on = false; }
-    if (dns_on) dns.processNextRequest();
+    if (ap && dns < 0) dns = dns_open();
+    else if (!ap && dns >= 0) { close(dns); dns = -1; }
+    if (dns >= 0) dns_poll(dns, (uint32_t)WiFi.softAPIP());
     server.handleClient();
     vTaskDelay(pdMS_TO_TICKS(5));
   }

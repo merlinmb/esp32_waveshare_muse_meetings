@@ -509,7 +509,7 @@ static bool s_have_radio = false;  // the pair task holds the BLE stack (taken o
 bool ble_radio_take(uint32_t wait_ms) { return xSemaphoreTake(s_radio_mx, pdMS_TO_TICKS(wait_ms)) == pdTRUE; }
 void ble_radio_give() { xSemaphoreGive(s_radio_mx); }
 
-bool ble_ram_ok() {
+static bool ble_ram_ok() {
   return heap_caps_get_free_size(BLE_RAM_CAPS) >= BLE_MIN_INTERNAL &&
          heap_caps_get_largest_free_block(BLE_RAM_CAPS) >= BLE_MIN_BLOCK;
 }

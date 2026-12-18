@@ -1,5 +1,5 @@
 #include "findmy_beacon.h"
-#include <NimBLEDevice.h>
+#include <esp_bt.h>
 #include <SD_MMC.h>
 #include <esp_random.h>
 #include <esp_heap_caps.h>
@@ -67,57 +67,108 @@ static bool load_keys() {
   return true;
 }
 
+// The beacon runs the Bluetooth controller alone, sized for one advertiser, and sends it the few HCI commands it
+// needs: with NimBLE on top Bluetooth takes ~57 KB of internal RAM (measured while pairing), about all that is free
+// with Wi-Fi up and speech-to-text loaded. Counted over the DMA reserve too, which the controller can use.
+#define RAM_CAPS (MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+#define MIN_FREE (48 * 1024)   // the controller takes 28 KB (measured), the rest is for Wi-Fi during the burst
+#define MIN_BLOCK (16 * 1024)
+
+static SemaphoreHandle_t s_hci_done = xSemaphoreCreateBinary();
+static volatile uint16_t s_hci_op;
+static volatile uint8_t s_hci_status;
+
+// Runs on the controller's task. Command Complete: 04 0e len packets opcode(2) status
+static int hci_recv(uint8_t *d, uint16_t len) {
+  if (len >= 7 && d[0] == 0x04 && d[1] == 0x0e && (d[4] | d[5] << 8) == s_hci_op) {
+    s_hci_status = d[6];
+    xSemaphoreGive(s_hci_done);
+  }
+  return 0;
+}
+
+static bool hci_cmd(uint16_t op, const uint8_t *params, uint8_t n) {
+  uint8_t p[4 + 32] = {0x01, (uint8_t)op, (uint8_t)(op >> 8), n};
+  if (n) memcpy(p + 4, params, n);
+  for (int i = 0; i < 100 && !esp_vhci_host_check_send_available(); i++) vTaskDelay(1);
+  if (!esp_vhci_host_check_send_available()) return false;
+  xSemaphoreTake(s_hci_done, 0);  // drop a stale completion
+  s_hci_op = op;
+  esp_vhci_host_send_packet(p, 4 + n);
+  return xSemaphoreTake(s_hci_done, pdMS_TO_TICKS(500)) == pdTRUE && s_hci_status == 0;
+}
+
+static bool controller_start() {
+  esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+  cfg.bluetooth_mode = ESP_BT_MODE_BLE;
+  cfg.ble_max_act = 1;  // the smallest allowed values: one advertiser, no scanning
+  cfg.ble_adv_dup_filt_max = 1;
+  cfg.normal_adv_size = 10;
+  cfg.mesh_adv_size = 10;
+  static const esp_vhci_host_callback_t cb = {[]() {}, hci_recv};
+  return esp_bt_controller_init(&cfg) == ESP_OK && esp_bt_controller_enable(ESP_BT_MODE_BLE) == ESP_OK &&
+         esp_vhci_host_register_callback(&cb) == ESP_OK;
+}
+
+static void controller_stop() {  // each call only acts if the controller got that far
+  esp_bt_controller_disable();
+  esp_bt_controller_deinit();
+}
+
 // One burst: Bluetooth up, ~1 s of non-connectable Offline Finding advertisements from the key's address, down.
 static void burst() {
   if (!ble_radio_take(0)) { set_status("Paused while Bluetooth pairing runs"); return; }
-  if (!ble_ram_ok()) {
-    ble_radio_give();
-    set_status("Burst skipped: not enough internal RAM for Bluetooth (retrying every minute)");
-    return;
-  }
   const uint8_t *k = s_keys + (size_t)s_key * KEY_LEN;
-  // Random static address = the key's first six bytes, top two bits set. NimBLE wants it least significant
+  // Random static address = the key's first six bytes, top two bits set. HCI wants it least significant
   // byte first; the reference firmware's esp_bd_addr_t is most significant first.
   uint8_t addr[6];
   addr[5] = k[0] | 0xC0;
   for (int i = 1; i < 6; i++) addr[5 - i] = k[i];
-  uint8_t adv[31] = {
+  uint8_t adv[32] = {
+      31,                      // data length, as LE Set Advertising Data takes it
       0x1e, 0xff, 0x4c, 0x00,  // length 30, manufacturer data, Apple
       0x12, 0x19, 0x00,        // Offline Finding, length 25, status
   };
-  memcpy(&adv[7], &k[6], 22);  // the rest of the key
-  adv[29] = k[0] >> 6;         // the key's two top bits, replaced by 0b11 in the address
-  adv[30] = 0x00;              // hint
+  memcpy(&adv[8], &k[6], 22);  // the rest of the key
+  adv[30] = k[0] >> 6;         // the key's two top bits, replaced by 0b11 in the address
+  adv[31] = 0x00;              // hint
+  static const uint8_t params[15] = {
+      ADV_INTERVAL & 0xff, ADV_INTERVAL >> 8, ADV_INTERVAL & 0xff, ADV_INTERVAL >> 8,
+      0x03, 0x01,              // non-connectable, from the random address
+      0, 0, 0, 0, 0, 0, 0,     // no peer
+      0x07, 0x00,              // all three advertising channels, no filter
+  };
 
-  wifi_ble_burst(true);
-  NimBLEDevice::init("");
-  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
-  NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM);
-  bool ok = ble_hs_id_set_rnd(addr) == 0;
-  if (ok) {
-    NimBLEAdvertising *a = NimBLEDevice::getAdvertising();
-    NimBLEAdvertisementData d;
-    d.addData((char *)adv, sizeof adv);
-    a->setAdvertisementType(BLE_GAP_CONN_MODE_NON);
-    a->setScanResponse(false);
-    a->setMinInterval(ADV_INTERVAL);
-    a->setMaxInterval(ADV_INTERVAL);
-    a->setAdvertisementData(d);
-    ok = a->start();
-    if (ok) {
-      vTaskDelay(pdMS_TO_TICKS(BURST_MS));
-      a->stop();
-    }
+  wifi_ble_burst(true);  // waits for a Wi-Fi join in progress, so the check below sees the RAM that join took
+  const size_t free_b = heap_caps_get_free_size(RAM_CAPS), block = heap_caps_get_largest_free_block(RAM_CAPS);
+  if (free_b < MIN_FREE || block < MIN_BLOCK) {
+    wifi_ble_burst(false);
+    ble_radio_give();
+    set_status("Burst skipped: not enough internal RAM for Bluetooth (" + String(free_b) + " free, largest block " +
+               String(block) + "; retrying every minute)");
+    return;
   }
-  NimBLEDevice::deinit(true);
-  NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_PUBLIC);  // a static setting: pairing must not inherit it
+  bool ok = controller_start();
+  const size_t free_on = heap_caps_get_free_size(RAM_CAPS);
+  static const uint8_t on = 1, off = 0;
+  ok = ok && hci_cmd(0x0c03, nullptr, 0)           // Reset
+       && hci_cmd(0x2005, addr, sizeof addr)       // LE Set Random Address
+       && hci_cmd(0x2006, params, sizeof params)   // LE Set Advertising Parameters
+       && hci_cmd(0x2008, adv, sizeof adv)         // LE Set Advertising Data
+       && hci_cmd(0x200a, &on, 1);                 // LE Set Advertising Enable
+  if (ok) {
+    vTaskDelay(pdMS_TO_TICKS(BURST_MS));
+    hci_cmd(0x200a, &off, 1);
+  }
+  controller_stop();
   wifi_ble_burst(false);
   ble_radio_give();
 
   if (!ok) { set_status("Bluetooth refused the advertisement"); return; }
-  if (s_bursts++ == 0)
-    Serial.printf("[findmy] first burst sent, key %u of %u, address %02x:%02x:%02x:%02x:%02x:%02x\n", s_key + 1,
-                  s_nkeys, addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+  Serial.printf("[findmy] burst %u sent, key %u of %u, address %02x:%02x:%02x:%02x:%02x:%02x (internal RAM free %u, "
+                "%u with Bluetooth on, %u after)\n", (unsigned)++s_bursts, s_key + 1, s_nkeys, addr[5], addr[4], addr[3],
+                addr[2], addr[1], addr[0], (unsigned)free_b, (unsigned)free_on,
+                (unsigned)heap_caps_get_free_size(RAM_CAPS));
   s_last_ok = millis();
   if (++s_uses >= BURSTS_PER_KEY) {
     s_uses = 0;
@@ -126,7 +177,7 @@ static void burst() {
   set_status("Advertising to Find My once a minute (" + String(s_nkeys) + " keys)");
 }
 
-// Internal-RAM stack: NimBLE's init reads PHY calibration from NVS, which a PSRAM stack cannot do.
+// Internal-RAM stack: starting the controller reads PHY calibration from NVS, which a PSRAM stack cannot do.
 static void beacon_task(void *) {
   uint32_t last_load = 0;
   bool first = true;
