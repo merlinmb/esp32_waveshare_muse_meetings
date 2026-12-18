@@ -10,12 +10,15 @@
 static lv_obj_t *s_reply, *s_ptt, *s_ptt_lbl;
 static bool s_boot_prev = false;
 static int s_rub_accum = 0;
+static bool s_tap_talk = false;  // listening was started by a tap on the button (not by holding BOOT)
+static uint32_t s_tap_ms;
+static const uint32_t TAP_TALK_MAX_MS = 30000;  // the capture buffer holds 30 s
 
-// The push-to-talk button doubles as the status bar: its label shows what Muse is doing
+// The Talk to Muse button doubles as the status bar: its label shows what Muse is doing
 static const char *ptt_text(MuseState s, bool stt_loading) {
   if (stt_loading && s != MuseState::Listening) return "Loading speech model...";
   switch (s) {
-    case MuseState::Listening: return "Release to send";
+    case MuseState::Listening: return s_tap_talk ? "Tap to send" : "Release to send";
     case MuseState::Thinking: return "Thinking...";
     case MuseState::Speaking: return "Speaking";
     case MuseState::Sleeping: return "Zzz";
@@ -23,10 +26,12 @@ static const char *ptt_text(MuseState s, bool stt_loading) {
   }
 }
 
-static void ptt_event(lv_event_t *e) {
-  lv_event_code_t c = lv_event_get_code(e);
-  if (c == LV_EVENT_PRESSED) muse_ptt_begin();
-  else if (c == LV_EVENT_RELEASED || c == LV_EVENT_PRESS_LOST) muse_ptt_end();
+// On-screen button: tap to start talking, tap again to send
+static void ptt_event(lv_event_t *) {
+  if (muse_state() == MuseState::Listening) { muse_ptt_end(); return; }
+  muse_ptt_begin();
+  s_tap_talk = muse_state() == MuseState::Listening;
+  s_tap_ms = millis();
 }
 
 static void avatar_event(lv_event_t *e) {
@@ -46,6 +51,10 @@ static void tick(lv_timer_t *) {
   static MuseState last_st = (MuseState)255;
   static int last_on = -1, last_stt = -1;
   MuseState st = muse_state();
+  if (s_tap_talk && st == MuseState::Listening) {
+    power_note_activity();  // nothing is being held, so keep the device from napping mid-sentence
+    if (millis() - s_tap_ms >= TAP_TALK_MAX_MS) { muse_ptt_end(); st = muse_state(); }
+  } else if (st != MuseState::Sleeping) s_tap_talk = false;
   bool on = muse_auth() == MuseAuth::Ok;
   bool stt_loading = oido_stt_loading();  // on-chip STT is still being installed / loaded
   if (st != last_st || (int)on != last_on || (int)stt_loading != last_stt) {
@@ -102,7 +111,7 @@ void scr_muse_build(lv_obj_t *page) {
   s_ptt = ui_btn(page, UI_CONTENT_W, ptt_h, COL_MUSE, "Talk to Muse", COL_BG, &lv_font_montserrat_20);
   s_ptt_lbl = lv_obj_get_child(s_ptt, 0);
   lv_obj_set_pos(s_ptt, UI_PAD, UI_CONTENT_BOTTOM - ptt_h);
-  lv_obj_add_event_cb(s_ptt, ptt_event, LV_EVENT_ALL, nullptr);
+  lv_obj_add_event_cb(s_ptt, ptt_event, LV_EVENT_CLICKED, nullptr);
 
   lv_timer_create(tick, 50, nullptr);
 }
